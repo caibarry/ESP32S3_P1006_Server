@@ -137,6 +137,9 @@ typedef int (*ipp_read_fn)(void *ctx, uint8_t *buf, size_t n);
 // Reads the request header and attribute section (up to the end-of-attributes
 // tag) from the stream; document data, if any, follows in the stream.
 // Returns 0 or an IPP status code (IPP_BAD_REQUEST, ...).
+// On error, req->raw is freed automatically and raw_len/nattrs are zeroed;
+// major, minor, op, and request_id (if the header was read) remain populated
+// for building error responses. Calling ipp_request_free() afterward is safe.
 int ipp_request_read(ipp_request_t *req, ipp_read_fn read, void *ctx);
 void ipp_request_free(ipp_request_t *req);
 
@@ -168,6 +171,7 @@ void ipp_out_append(ipp_out_t *dst, const ipp_out_t *src);
 
 // One value. name == NULL adds another value to the previous attribute.
 void ipp_out_raw(ipp_out_t *o, uint8_t tag, const char *name, const void *value, size_t len);
+// Passing s == NULL sets o->oom = true.
 void ipp_out_str(ipp_out_t *o, uint8_t tag, const char *name, const char *s);
 void ipp_out_int(ipp_out_t *o, uint8_t tag, const char *name, int32_t v);    // integer / enum
 void ipp_out_bool(ipp_out_t *o, const char *name, bool v);

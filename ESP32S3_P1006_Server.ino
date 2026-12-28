@@ -1,5 +1,20 @@
 // =====================================================
-// ESP32-S3 → HP LaserJet P1006 USB 網路列印伺服器（最終定版 v36，Arduino-ESP32 Core 4.0.0）
+// ESP32-S3 → HP LaserJet P1006 USB 網路列印伺服器（最終定版 v37，Arduino-ESP32 Core 4.0.0）
+//
+// v37 相對 v36 的更新：
+//  1. 全面優化 AirPrint 轉碼與 USB 平行管線：
+//     - jbig1_enc：拆表至內部 DRAM、暫存器提升、noinline qm_renorm、8 像素全白快速路徑、
+//       -O2 最佳化、tail_mask 修正、jbig1_enc_reset() 多頁重用緩衝與邊界防呆。
+//     - hp_xqx：延遲歸零與全白列快速路徑、特化 1/3 bpp 迴圈與 sRGB 白像素快篩、
+//       cur_row 改用內部 DRAM、合併 XQX 標頭寫入、修正 page_begin 失敗鎖定 failed、移除未使用 dots()。
+//     - raster：延遲填白、rd_u8() 快速路徑、多頁重用 line 緩衝區、修正錯誤碼與 dpi 邊界檢查。
+//     - ap_pump_system() 補呼叫 ap_usb_step_tx(false) 與 30 ms 控制輪詢節流，達成轉碼與 USB DMA 重疊。
+//  2. IPP / AirPrint / OTA / 狀態機健壯性補強：
+//     - ipp：集中 fail 清理 req->raw、嚴格 delimiter 與 group==0 驗證、輸出溢位與年份範圍防呆。
+//     - airprint_server：修正 Content-Length/chunked 衝突、trailer 吞錯、負數回呼錯誤碼與狀態映射、
+//       media-col 未閉合漏驗、停服關閉殘餘連線與啟用 AP_HDR_TIMEOUT_MS。
+//     - 主程式：離線/故障清 manual_soft_reset_requested、job_active/cancel_requested 移出條件編譯、
+//       OTA 入口防重啟倒數重複觸發、拒收重複 Content-Length、/status 新增 loop_stack_min 高水位觀測。
 //
 // v36 相對 v35 的更新：
 //  1. 微調 AirPrint（HP P1006 XQX）列印濃淡與小字銳利度：
@@ -453,7 +468,8 @@ static size_t spool_used = 0;
 static JobPhase job_phase = JOB_PHASE_IDLE;
 static uint64_t job_rx_bytes = 0;
 static uint64_t job_tx_bytes = 0;
-static uint8_t current_job_source_code = 0;   // 0 = RAW, 1 = AirPrint
+static bool job_active = false;
+static bool cancel_requested = false;
 
 #if ENABLE_AIRPRINT
 static char airprint_uuid[40] = "";
@@ -464,6 +480,7 @@ static bool ap_usb_started = false;
 static bool ap_usb_failed = false;
 static bool ap_using_spool = false;
 static unsigned long ap_last_status_poll_ms = 0;
+static unsigned long ap_last_ctrl_poll_ms = 0;
 static bool ap_in_pump = false;
 #endif
 
@@ -474,8 +491,6 @@ volatile bool system_fault = false;
 #if ENABLE_STATUS_SERVER
 WiFiServer statusServer(STATUS_HTTP_PORT);
 bool status_server_running = false;
-static bool job_active = false;
-static bool cancel_requested = false;
 static bool manual_soft_reset_requested = false;
 static bool manual_reboot_requested = false;
 static bool ota_reboot_requested = false;
@@ -1594,7 +1609,7 @@ static int format_status_body(const char** out_sys_state) {
     int body_len = snprintf(
         status_body,
         sizeof(status_body),
-        "ESP32-S3 HP LaserJet P1006 Print Server (v36)\n"
+        "ESP32-S3 HP LaserJet P1006 Print Server (v37)\n"
         "---------------------------------------------\n"
         "state            : %s\n"
         "uptime           : %lud %02luh %02lum %02lus (%llu s)\n"
@@ -1634,7 +1649,8 @@ static int format_status_body(const char** out_sys_state) {
         "wifi_rssi        : %d dBm\n"
         "wifi_fail_count  : %d\n"
         "free_heap        : %lu bytes (min=%lu)\n"
-        "free_psram       : %lu bytes\n",
+        "free_psram       : %lu bytes\n"
+        "loop_stack_min   : %u bytes\n",
         sys_state,
         (unsigned long)up_days,
         (unsigned long)up_hours,
@@ -1688,7 +1704,8 @@ static int format_status_body(const char** out_sys_state) {
         wifiFailCount,
         (unsigned long)ESP.getFreeHeap(),
         (unsigned long)ESP.getMinFreeHeap(),
-        (unsigned long)ESP.getFreePsram()
+        (unsigned long)ESP.getFreePsram(),
+        (unsigned)uxTaskGetStackHighWaterMark(NULL)
     );
 
     if (body_len < 0) {
@@ -1860,7 +1877,7 @@ static void send_http_history_json(WiFiClient& client) {
 #if ENABLE_WEB_OTA
 static void handle_ota_upload(WiFiClient& client, size_t content_length) {
 
-    if (job_active || transfer_in_flight) {
+    if (job_active || transfer_in_flight || ota_reboot_requested || manual_reboot_requested) {
         send_http_text(
             client,
             "409 Conflict",
@@ -2197,7 +2214,7 @@ details summary{cursor:pointer;font-size:14px;font-weight:600;color:#111827;user
 <body>
 <div class="card">
 <div class="hdr">
-<h1>HP LaserJet P1006 列印伺服器 (v36)</h1>
+<h1>HP LaserJet P1006 列印伺服器 (v37)</h1>
 <span id="badge" class=")HTML";
 
     static const char HTML_PART2[] = R"HTML(">)HTML";
@@ -3002,10 +3019,11 @@ static bool handle_one_status_client() {
                             token_matched = true;
                         }
                     } else if (starts_with_ci(hdr_line, "content-length:")) {
-                        has_content_length = true;
-                        if (hdr_truncated) {
+                        if (has_content_length || hdr_truncated) {
+                            has_content_length = true;
                             content_length_valid = false;
                         } else {
+                            has_content_length = true;
                             char* val = trim_http_ows(hdr_line + 15);
                             if (val[0] == '\0') {
                                 content_length_valid = false;
@@ -3315,6 +3333,9 @@ static void enter_fault_state(const char* why) {
     printer_ready = false;
     fw_state = FW_STATE_IDLE;
     fw_retry_pending = false;
+#if ENABLE_STATUS_SERVER
+    manual_soft_reset_requested = false;
+#endif
 
     set_rtc_restart_reason(why);
 
@@ -4158,6 +4179,9 @@ void cleanup_device() {
     fw_state = FW_STATE_IDLE;
     fw_probe_tries = 0;
     fw_verify_tries = 0;
+#if ENABLE_STATUS_SERVER
+    manual_soft_reset_requested = false;
+#endif
 
     stop_print_server();
 
@@ -5093,6 +5117,18 @@ static uint8_t ap_get_hw_alert_flags() {
 #endif
 }
 
+#if ENABLE_PSRAM_SPOOLER
+static bool ap_usb_step_tx(bool flush_now);
+#endif
+
+static void ap_poll_control_throttled() {
+    unsigned long now = millis();
+    if (now - ap_last_ctrl_poll_ms >= 30) {
+        ap_last_ctrl_poll_ms = now;
+        airprint_server_poll_control();
+    }
+}
+
 static void ap_pump_system(bool poll_http) {
     if (ap_in_pump) {
         return;
@@ -5102,6 +5138,12 @@ static void ap_pump_system(bool poll_http) {
     if (client_hdl != NULL) {
         usb_host_client_handle_events(client_hdl, 0);
     }
+#if ENABLE_PSRAM_SPOOLER
+    // AirPrint 轉碼期間同步推進 PSRAM 佇列至 USB，避免剩餘資料等到下一個 64KB chunk 才送出
+    if (job_phase == JOB_PHASE_AIRPRINT && ap_using_spool && !ap_usb_failed) {
+        ap_usb_step_tx(false);
+    }
+#endif
 #if ENABLE_STATUS_SERVER
     if (poll_http && (millis() - ap_last_status_poll_ms >= STATUS_JOB_POLL_INTERVAL_MS)) {
         ap_last_status_poll_ms = millis();
@@ -5233,7 +5275,6 @@ static bool ap_usb_job_begin(IPAddress peer_ip) {
     job_phase = JOB_PHASE_AIRPRINT;
     job_rx_bytes = 0;
     job_tx_bytes = 0;
-    current_job_source_code = 1;
 
     ap_usb_tx_pending = false;
     ap_usb_inflight_len = 0;
@@ -5289,7 +5330,7 @@ static bool ap_usb_job_write(const uint8_t* data, size_t len) {
                 return false;
             }
             ap_pump_system(true);
-            airprint_server_poll_control();
+            ap_poll_control_throttled();
             delay(1);
         }
         return ap_usb_step_tx(false);
@@ -5317,7 +5358,7 @@ static bool ap_usb_job_flush() {
     if (ap_using_spool) {
         while (spool_used > 0 || ap_usb_tx_pending || transfer_in_flight) {
             ap_pump_system(true);
-            airprint_server_poll_control();
+            ap_poll_control_throttled();
             if (!ap_usb_step_tx(true)) {
                 return false;
             }
@@ -5365,7 +5406,6 @@ static void ap_usb_job_end(bool ok, bool canceled, IPAddress peer_ip, uint32_t d
     job_phase = JOB_PHASE_IDLE;
     job_rx_bytes = 0;
     job_tx_bytes = 0;
-    current_job_source_code = 0;
 
     PrintJobResult res = (ok && !canceled_by_user) ? JOB_COMPLETED : JOB_FAILED;
     finalize_print_job(res, final_tx, usb_started, canceled_by_user, peer_ip, duration_ms, 1);
@@ -5669,7 +5709,6 @@ void handle_print_job_spooled(WiFiClient& client) {
 
     bool job_tcp_open = true;
     bool tcp_idle_ended = false;
-    bool peer_closed_cleanly = false;
     bool usb_started = false;
     bool usb_tx_pending = false;
 
@@ -5829,7 +5868,6 @@ void handle_print_job_spooled(WiFiClient& client) {
                     client.stop();
                     job_tcp_open = false;
                     if (!wifi_lost && WiFi.status() == WL_CONNECTED) {
-                        peer_closed_cleanly = true;
                         job_phase = JOB_PHASE_SPOOL_PRINTING;
                         srv_log_printf(
                             "[SPOOL] TCP 接收完成（共 %llu bytes），剩餘 %u bytes 由 PSRAM 佇列送往印表機。\n",
@@ -5966,7 +6004,6 @@ void handle_print_job_spooled(WiFiClient& client) {
     if (job_result == JOB_COMPLETED && tcp_idle_ended) {
         job_result = JOB_IDLE_ENDED;
     }
-    (void)peer_closed_cleanly;
 
     spool_reset();
     job_phase = JOB_PHASE_IDLE;

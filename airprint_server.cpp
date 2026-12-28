@@ -120,7 +120,6 @@ struct ApConn {
     bool body_eof;
     bool body_broken;
     bool in_chunks;
-    bool chunk_line_wait;
 };
 
 // =====================================================
@@ -249,7 +248,6 @@ static void ap_reset_req(ApConn* c)
     c->body_eof = false;
     c->body_broken = false;
     c->in_chunks = false;
-    c->chunk_line_wait = false;
 }
 
 static void ap_close_conn(ApConn* c)
@@ -461,8 +459,15 @@ static int ap_body_read(ApConn* c, uint8_t* out, size_t n, uint32_t timeout_ms, 
         }
         c->in_chunks = true;
         if (sz == 0) {
-            while (ap_read_line_wait(c, line, sizeof(line), timeout_ms, allow_ctrl, check_cancel) > 0) {
-                // skip trailers
+            for (;;) {
+                int tr = ap_read_line_wait(c, line, sizeof(line), timeout_ms, allow_ctrl, check_cancel);
+                if (tr < 0) {
+                    c->body_broken = true;
+                    return -1;
+                }
+                if (tr == 0) {
+                    break;
+                }
             }
             c->body_eof = true;
             return 0;
@@ -1303,10 +1308,10 @@ static bool ap_media_col_supported(const ipp_request_t* req, int begin, int* end
     bool ok = false, closed = false;
     for (int i = begin; i < req->nattrs && !closed; i++) {
         const ipp_attr_t* a = &req->attrs[i];
-        last = i;
         if (a->group != IPP_TAG_JOB || (i > begin && a->name_len != 0)) {
             break;
         }
+        last = i;
         if (a->tag == IPP_TAG_BEGIN_COLLECTION) {
             if (++depth == 2 && strcmp(member, "media-size") != 0) {
                 break;
@@ -1518,16 +1523,23 @@ static int ap_xqx_sync(void* ctx)
     return 0;
 }
 
+enum {
+    AP_PIPE_ERR_CANCELED = -101,
+    AP_PIPE_ERR_BAD_DPI  = -102,
+    AP_PIPE_ERR_NOMEM    = -103,
+    AP_PIPE_ERR_DEVICE   = -104,
+};
+
 static int ap_pipe_page_begin(void* user, const raster_page_t* pg)
 {
     ApPipe* p = (ApPipe*)user;
     if (ap_pipe_canceled(p)) {
-        return 1;
+        return AP_PIPE_ERR_CANCELED;
     }
     if (pg->dpi != HP_XQX_DPI) {
         ap_logf("[IPP] 工作 #%d 不支援解析度 %d dpi（僅支援 600 dpi）。\n", p->job->id, pg->dpi);
         p->err = IPP_DOCUMENT_FORMAT_ERROR;
-        return 2;
+        return AP_PIPE_ERR_BAD_DPI;
     }
     if (!p->xqx) {
         int paper = hp_xqx_paper_for(pg->width, pg->height, pg->dpi);
@@ -1539,7 +1551,7 @@ static int ap_pipe_page_begin(void* user, const raster_page_t* pg)
         p->xqx = hp_xqx_job_begin(&io, pg->dpi, paper);
         if (!p->xqx) {
             p->err = IPP_INTERNAL_ERROR;
-            return 3;
+            return AP_PIPE_ERR_NOMEM;
         }
     }
     p->cur_page = pg->page;
@@ -1550,7 +1562,7 @@ static int ap_pipe_page_begin(void* user, const raster_page_t* pg)
     s_active_line_pct = 0;
     if (hp_xqx_page_begin(p->xqx, pg->width, pg->height, pg->bytes_pp) != 0) {
         p->err = IPP_DEVICE_ERROR;
-        return 4;
+        return AP_PIPE_ERR_DEVICE;
     }
     return 0;
 }
@@ -1559,7 +1571,7 @@ static int ap_pipe_line(void* user, int y, const uint8_t* px)
 {
     ApPipe* p = (ApPipe*)user;
     if (ap_pipe_canceled(p)) {
-        return 1;
+        return AP_PIPE_ERR_CANCELED;
     }
     if ((y & 31) == 31) {
         int pct = (p->cur_height > 0) ? (int)(((int64_t)(y + 1) * 100LL) / p->cur_height) : 0;
@@ -1570,14 +1582,14 @@ static int ap_pipe_line(void* user, int y, const uint8_t* px)
         }
         ap_pump(true);
         if (ap_pipe_canceled(p)) {
-            return 1;
+            return AP_PIPE_ERR_CANCELED;
         }
     }
     if (hp_xqx_page_line(p->xqx, y, px) != 0) {
         if (!p->write_failed && !ap_pipe_canceled(p)) {
             p->err = IPP_DEVICE_ERROR;
         }
-        return 4;
+        return AP_PIPE_ERR_DEVICE;
     }
     p->job->line = y + 1;
     return 0;
@@ -1590,7 +1602,7 @@ static int ap_pipe_page_end(void* user, const raster_page_t* pg)
         if (!p->write_failed && !ap_pipe_canceled(p)) {
             p->err = IPP_DEVICE_ERROR;
         }
-        return 4;
+        return AP_PIPE_ERR_DEVICE;
     }
     p->job->impressions++;
     p->job->sheets++;
@@ -1670,25 +1682,28 @@ static int ap_run_document(int slot, ApJob* j, const char** message)
         if (p.write_failed) {
             j->reason = "printer-stopped";
             status = IPP_DEVICE_ERROR;
+        } else if (p.err) {
+            j->reason = (p.err == IPP_INTERNAL_ERROR) ? "aborted-by-system" : "document-unprintable-error";
+            status = p.err;
         } else if (r == 0) {
             j->reason = "document-format-error";
             status = IPP_DOCUMENT_FORMAT_ERROR;
-        } else if (r < 0) {
+        } else if (r == RASTER_ERR_NOMEM) {
+            j->reason = "aborted-by-system";
+            status = IPP_INTERNAL_ERROR;
+        } else if (r < 0 && r >= RASTER_ERR_NOMEM) {
             bool bad_data = (r == RASTER_ERR_UNSUPPORTED || r == RASTER_ERR_FORMAT);
             j->reason = bad_data ? "document-unprintable-error" : "aborted-by-system";
-            status = (r == RASTER_ERR_IO && p.input_failed) ? IPP_OK
+            status = (r == RASTER_ERR_IO && p.input_failed) ? IPP_BAD_REQUEST
                      : (bad_data && j->impressions == 0) ? IPP_DOCUMENT_FORMAT_NOT_SUPPORTED
                      : IPP_DOCUMENT_FORMAT_ERROR;
-        } else if (p.err) {
-            j->reason = "document-unprintable-error";
-            status = p.err;
         } else {
             j->reason = "printer-stopped";
             status = IPP_DEVICE_ERROR;
         }
         ap_job_finish(j, AP_JOB_ABORTED);
         ap_logf("[IPP] 工作 #%d 失敗（r=%d：%s，%llu bytes）。\n",
-                j->id, r, r < 0 ? raster_strerror(r) : "error", (unsigned long long)j->bytes);
+                j->id, r, (r < 0 && r >= RASTER_ERR_NOMEM) ? raster_strerror(r) : "error", (unsigned long long)j->bytes);
     }
     return status;
 }
@@ -1699,9 +1714,9 @@ static int ap_run_document(int slot, ApJob* j, const char** message)
 static void ap_handle_ipp(int slot, bool allow_print)
 {
     ApConn* c = &s_conns[slot];
-    if (c->te_invalid) {
+    if (c->te_invalid || (c->has_length && !c->length_valid) || (c->chunked && c->has_length)) {
         c->keep_alive = false;
-        ap_send_http(c, "400 Bad Request", "text/plain", NULL, "unsupported transfer encoding", 29);
+        ap_send_http(c, "400 Bad Request", "text/plain", NULL, "invalid length or transfer encoding", 35);
         return;
     }
 
@@ -1726,14 +1741,17 @@ static void ap_handle_ipp(int slot, bool allow_print)
     ipp_out_init(&body);
 
     int status = ipp_request_read(req, ap_body_read_exact, c);
-    uint8_t major = (req->major == 1 || req->major == 2) ? req->major : 1;
-    uint8_t minor = (req->major == 1 || req->major == 2) ? req->minor : 1;
+    bool ver_ok = (req->major == 1 || req->major == 2) && req->minor <= 1;
+    uint8_t major = ver_ok ? req->major : 1;
+    uint8_t minor = ver_ok ? req->minor : 1;
 
     if (status == IPP_BAD_REQUEST || status == IPP_INTERNAL_ERROR) {
         c->keep_alive = false;
         ipp_request_free(req);
         free(req);
-        ap_send_http(c, "400 Bad Request", "text/plain", NULL, "", 0);
+        ap_send_http(c,
+                     status == IPP_INTERNAL_ERROR ? "500 Internal Server Error" : "400 Bad Request",
+                     "text/plain", NULL, "", 0);
         return;
     }
 
@@ -1818,6 +1836,10 @@ static void ap_handle_ipp(int slot, bool allow_print)
             if (req->op == IPP_OP_PRINT_JOB) {
                 int run_st = ap_run_document(slot, j, &message);
                 status = (run_st == IPP_OK && check_st == IPP_OK_IGNORED) ? IPP_OK_IGNORED : run_st;
+                if (!c->body_eof) {
+                    skip_drain = true;
+                    c->keep_alive = false;
+                }
             } else {
                 status = check_st;
             }
@@ -1849,6 +1871,10 @@ static void ap_handle_ipp(int slot, bool allow_print)
                 }
                 j->opening = true;
                 status = ap_run_document(slot, j, &message);
+                if (!c->body_eof) {
+                    skip_drain = true;
+                    c->keep_alive = false;
+                }
             }
             if (j) {
                 ipp_out_group(&body, IPP_TAG_JOB);
@@ -1983,7 +2009,7 @@ static void ap_handle_ipp(int slot, bool allow_print)
     if (!skip_drain) {
         ap_drain_body_limited(c, allow_print ? 65536U : 4096U);
     }
-    if (out.oom || body.oom) {
+    if (out.oom || body.oom || unsup.oom) {
         c->keep_alive = false;
         ap_send_http(c, "500 Internal Server Error", "text/plain", NULL, "", 0);
     } else {
@@ -2094,13 +2120,14 @@ static void ap_poll_slots(bool allow_print)
             continue;
         }
         if (r == 0) {
-            if ((now - c->last_active_ms) >= AP_IDLE_TIMEOUT_MS) {
+            uint32_t idle_limit = c->req_started ? AP_HDR_TIMEOUT_MS : AP_IDLE_TIMEOUT_MS;
+            if ((now - c->last_active_ms) >= idle_limit) {
                 ap_close_conn(c);
             }
             continue;
         }
         ap_handle_request(i, allow_print);
-        if (!c->keep_alive || c->fd < 0) {
+        if (!s_running || !c->keep_alive || c->fd < 0) {
             ap_close_conn(c);
         } else {
             ap_reset_req(c);

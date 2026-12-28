@@ -38,10 +38,14 @@ typedef struct {
 } raster_page_t;
 
 typedef struct {
-    // return 0 to continue, non-zero to stop decoding (returned by raster_decode)
+    // Return 0 to continue, non-zero to stop decoding (returned by raster_decode).
+    // Callers distinguishing callback errors from page counts purely by return
+    // value should return values < -4; otherwise track error state in user.
     int (*page_begin)(void *user, const raster_page_t *pg);
     // pixels == NULL: the line is entirely white
     int (*line)(void *user, int y, const uint8_t *pixels);
+    // Called only if page_begin and all line calls returned 0; on early error
+    // the caller must clean up any per-page/job state.
     int (*page_end)(void *user, const raster_page_t *pg);
 } raster_cb_t;
 

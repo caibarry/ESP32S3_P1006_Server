@@ -1,4 +1,4 @@
-# ESP32-S3 HP LaserJet P1006 網路列印伺服器（v36）
+# ESP32-S3 HP LaserJet P1006 網路列印伺服器（v37）
 
 將 **HP LaserJet P1006** USB 雷射印表機轉為具備 **PC 端 Port 9100 RAW** 與 **手機端 AirPrint / IPP Everywhere（Port 631）** 雙通道的無線網路列印伺服器。
 
@@ -24,7 +24,7 @@
 - **雙通道列印架構（互斥保護）**：
   - **Port 9100 RAW**：維持電腦端原生驅動高速列印，搭配 **6 MB PSRAM Spooler** 環形緩衝。
   - **Port 631 AirPrint / IPP Everywhere**：支援 iPhone / iPad 免安裝驅動直接列印（Apple URF `image/urf` / PWG Raster `image/pwg-raster`）。
-- **HP P1006 專屬轉碼管線（v36 調校）**：
+- **HP P1006 專屬轉碼管線（v37 調校與優化）**：
   - 支援 **FastRes 1200（`1200×600`，`VIDEO_BPP=2`）** 3 階邊緣感知誤差擴散，對齊 `foo2xqx` 標準可列印邊界裁切（A4 `4784×6848` / Letter `4924×6432`）。
   - JBIG1 編碼緩衝區使用 PSRAM **`65536` bytes** 分塊，對齊 `foo2xqx` BIH 標頭（`MX=16`、`OPTIONS=0x5c`）。
   - PJL `DENSITY=4`，極黑（`<=64`）與極白（`>=244`）略過誤差擴散以減少雜點、強化細字濃度。
