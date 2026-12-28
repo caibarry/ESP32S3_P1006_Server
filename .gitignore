@@ -1,0 +1,17 @@
+# 本機敏感設定（Wi-Fi 憑證與控制 Token，切勿提交）
+secrets.h
+
+# 編譯輸出與 Web OTA 韌體映像（請改放 GitHub Releases）
+*.bin
+*.elf
+*.map
+build/
+build_*/
+
+# IDE 與作業系統暫存檔
+.vscode/
+.DS_Store
+Thumbs.db
+desktop.ini
+*.log
+*.tmp
