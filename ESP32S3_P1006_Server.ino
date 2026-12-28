@@ -1,5 +1,23 @@
 // =====================================================
-// ESP32-S3 → HP LaserJet P1006 USB 網路列印伺服器（最終定版 v37，Arduino-ESP32 Core 4.0.0）
+// ESP32-S3 → HP LaserJet P1006 USB 網路列印伺服器（最終定版 v38，Arduino-ESP32 Core 4.0.0）
+//
+// v38 相對 v37 的更新：
+//  1. 修正 AirPrint 連線穩定度與協定邊界（4 項高優先 Bug）：
+//     - ap_poll_slots() 閒置逾時改即時讀取 ap_now_ms() 並使用有號差值，避免無號數下溢誤殺連線。
+//     - URF 列印成功後若 !c->body_eof（chunked 結尾 0\r\n\r\n 尚未讀出），改以短上限/短超時排空，
+//       避免立即關閉 socket 送出 TCP RST 導致 iOS / CUPS 誤判失敗。
+//     - 控制輪詢模式（ap_read_line_until / ap_body_read_until / ap_drain_body_limited / ap_send_all）
+//       改用共用總 deadline 與較短上限（500 ms），避免慢速次連線阻塞列印；文件讀取維持單次 30 s。
+//     - airprint_server_stop() 同步取消進行中工作，且 ap_poll_slots() 停服後立即 break。
+//  2. 協定合規性、記憶體與細節補強：
+//     - airprint_server：驗證 chunk 結尾 CRLF、標頭異常檢查移至 ap_handle_request() 最開頭、
+//       正規化 ipp_port/web_port 與 ap_web_uri()、補齊 job-creation-attributes-supported 與
+//       last-document 布林驗證、change-time 改為 1、alerts 位元遮罩、多值屬性 group 邊界檢查、
+//       ap_send_all() 移除 512 B 堆疊緩衝、移除未使用 content_type、media-* 動態迴圈輸出。
+//     - raster：新增 Apple URF ph[1] 色彩空間檢查（8-bpp: 0/4，24-bpp: 1/3/5，拒絕 CMYK/CIELab）。
+//     - ipp：req->raw 與 ipp_out_t 改用 AP_MALLOC_BULK / AP_REALLOC_BULK；新增 IPP_MULTIPLE_DOCUMENT_JOBS_NOT_SUPPORTED。
+//     - hp_xqx：hp_xqx_paper_for() 同時考量寬高並支援橫向光柵辨識。
+//     - 主程式：移除 ap_usb_* 中殘餘的 #if ENABLE_STATUS_SERVER 條件保護。
 //
 // v37 相對 v36 的更新：
 //  1. 全面優化 AirPrint 轉碼與 USB 平行管線：
@@ -1609,7 +1627,7 @@ static int format_status_body(const char** out_sys_state) {
     int body_len = snprintf(
         status_body,
         sizeof(status_body),
-        "ESP32-S3 HP LaserJet P1006 Print Server (v37)\n"
+        "ESP32-S3 HP LaserJet P1006 Print Server (v38)\n"
         "---------------------------------------------\n"
         "state            : %s\n"
         "uptime           : %lud %02luh %02lum %02lus (%llu s)\n"
@@ -2214,7 +2232,7 @@ details summary{cursor:pointer;font-size:14px;font-weight:600;color:#111827;user
 <body>
 <div class="card">
 <div class="hdr">
-<h1>HP LaserJet P1006 列印伺服器 (v37)</h1>
+<h1>HP LaserJet P1006 列印伺服器 (v38)</h1>
 <span id="badge" class=")HTML";
 
     static const char HTML_PART2[] = R"HTML(">)HTML";
@@ -5080,27 +5098,17 @@ static bool ap_is_system_fault() {
 }
 
 static bool ap_is_usb_job_active() {
-#if ENABLE_STATUS_SERVER
     return job_active || transfer_in_flight;
-#else
-    return transfer_in_flight;
-#endif
 }
 
 static bool ap_is_cancel_requested() {
-#if ENABLE_STATUS_SERVER
     return cancel_requested;
-#else
-    return false;
-#endif
 }
 
 static void ap_request_cancel() {
-#if ENABLE_STATUS_SERVER
     if (job_active) {
         cancel_requested = true;
     }
-#endif
 }
 
 static uint8_t ap_get_hw_alert_flags() {
@@ -5268,10 +5276,8 @@ static bool ap_usb_job_begin(IPAddress peer_ip) {
         return false;
     }
 
-#if ENABLE_STATUS_SERVER
     job_active = true;
     cancel_requested = false;
-#endif
     job_phase = JOB_PHASE_AIRPRINT;
     job_rx_bytes = 0;
     job_tx_bytes = 0;
@@ -5396,13 +5402,9 @@ static void ap_usb_job_end(bool ok, bool canceled, IPAddress peer_ip, uint32_t d
     ap_usb_started = false;
     ap_usb_failed = false;
 
-#if ENABLE_STATUS_SERVER
     bool canceled_by_user = canceled || cancel_requested;
     job_active = false;
     cancel_requested = false;
-#else
-    bool canceled_by_user = canceled;
-#endif
     job_phase = JOB_PHASE_IDLE;
     job_rx_bytes = 0;
     job_tx_bytes = 0;

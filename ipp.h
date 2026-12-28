@@ -105,6 +105,7 @@ extern "C" {
 #define IPP_NOT_ACCEPTING_JOBS 0x0506
 #define IPP_BUSY 0x0507
 #define IPP_JOB_CANCELED 0x0508
+#define IPP_MULTIPLE_DOCUMENT_JOBS_NOT_SUPPORTED 0x0509
 
 // ---------------------------------------------------------------------------
 // request

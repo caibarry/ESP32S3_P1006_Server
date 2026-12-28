@@ -85,14 +85,31 @@ struct xqx_job {
 
 int hp_xqx_paper_for(int width_px, int height_px, int dpi)
 {
-    (void)width_px;
     if (dpi <= 0)
         return 0;
     long h = (long)height_px * 2540 / dpi;
+    if (width_px <= 0) {
+        int best = 0;
+        for (int i = 1; i < HP_XQX_NUM_PAPERS; i++) {
+            if (labs(hp_xqx_papers[i].height - h) < labs(hp_xqx_papers[best].height - h))
+                best = i;
+        }
+        return best;
+    }
+    long w = (long)width_px * 2540 / dpi;
+    if (w > h) {
+        long tmp = w;
+        w = h;
+        h = tmp;
+    }
     int best = 0;
+    long best_diff = labs(hp_xqx_papers[0].width - w) + labs(hp_xqx_papers[0].height - h);
     for (int i = 1; i < HP_XQX_NUM_PAPERS; i++) {
-        if (labs(hp_xqx_papers[i].height - h) < labs(hp_xqx_papers[best].height - h))
+        long diff = labs(hp_xqx_papers[i].width - w) + labs(hp_xqx_papers[i].height - h);
+        if (diff < best_diff) {
             best = i;
+            best_diff = diff;
+        }
     }
     return best;
 }

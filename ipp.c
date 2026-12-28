@@ -19,6 +19,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 #include "ipp.h"
+#include "ap_mem.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -54,7 +55,7 @@ int ipp_request_read(ipp_request_t *req, ipp_read_fn read, void *ctx)
     // Copy the attribute section into one buffer, then index it. Values are
     // read with their length prefixes so the parse below is bounds-safe.
     size_t cap = 2048;
-    req->raw = (uint8_t *)malloc(cap);
+    req->raw = (uint8_t *)AP_MALLOC_BULK(cap);
     if (!req->raw)
         return IPP_INTERNAL_ERROR;
     for (;;) {
@@ -72,7 +73,7 @@ int ipp_request_read(ipp_request_t *req, ipp_read_fn read, void *ctx)
             cap *= 2;
             if (cap > IPP_MAX_ATTR_SECTION)
                 cap = IPP_MAX_ATTR_SECTION;
-            uint8_t *nb = (uint8_t *)realloc(req->raw, cap);
+            uint8_t *nb = (uint8_t *)AP_REALLOC_BULK(req->raw, cap);
             if (!nb) {
                 err = IPP_INTERNAL_ERROR;
                 goto fail;
@@ -106,7 +107,7 @@ int ipp_request_read(ipp_request_t *req, ipp_read_fn read, void *ctx)
                     cap *= 2;
                 if (cap > IPP_MAX_ATTR_SECTION)
                     cap = IPP_MAX_ATTR_SECTION;
-                uint8_t *nb = (uint8_t *)realloc(req->raw, cap);
+                uint8_t *nb = (uint8_t *)AP_REALLOC_BULK(req->raw, cap);
                 if (!nb) {
                     err = IPP_INTERNAL_ERROR;
                     goto fail;
@@ -286,7 +287,7 @@ static void put(ipp_out_t *o, const void *data, size_t n)
             cap *= 2;
         if (cap > IPP_MAX_OUT_BUF)
             cap = IPP_MAX_OUT_BUF;
-        uint8_t *nb = (uint8_t *)realloc(o->buf, cap);
+        uint8_t *nb = (uint8_t *)AP_REALLOC_BULK(o->buf, cap);
         if (!nb) {
             o->oom = true;
             return;

@@ -40,12 +40,17 @@
 #define AP_MAX_CONNS            8
 #define AP_MAX_JOBS             8
 #define AP_CONN_BUF_SIZE        2048
-#define AP_IDLE_TIMEOUT_MS      15000U
-#define AP_HDR_TIMEOUT_MS       2000U
-#define AP_CTRL_BODY_TIMEOUT_MS 2000U
-#define AP_DOC_BODY_TIMEOUT_MS  30000U
-#define AP_SEND_TIMEOUT_MS      5000U
-#define AP_CTRL_POLL_MS         30U
+#define AP_IDLE_TIMEOUT_MS          15000U
+#define AP_HDR_TIMEOUT_MS           2000U
+#define AP_CTRL_BODY_TIMEOUT_MS     2000U
+#define AP_CTRL_POLL_BODY_TIMEOUT_MS 500U
+#define AP_CTRL_POLL_SEND_TIMEOUT_MS 500U
+#define AP_DOC_BODY_TIMEOUT_MS      30000U
+#define AP_SEND_TIMEOUT_MS          5000U
+#define AP_DRAIN_TIMEOUT_MS         1500U
+#define AP_SUCCESS_DRAIN_BYTES      256U
+#define AP_SUCCESS_DRAIN_TIMEOUT_MS 300U
+#define AP_CTRL_POLL_MS             30U
 #define AP_PENDING_TIMEOUT_S    60
 #define AP_MAX_HDR_LINE         512
 #define AP_MAX_HEADERS          48
@@ -107,7 +112,6 @@ struct ApConn {
     char method[8];
     char path[128];
     char host[96];
-    char content_type[64];
     bool http10;
     bool keep_alive;
     bool has_length;
@@ -235,7 +239,6 @@ static void ap_reset_req(ApConn* c)
     c->method[0] = '\0';
     c->path[0] = '\0';
     c->host[0] = '\0';
-    c->content_type[0] = '\0';
     c->http10 = false;
     c->keep_alive = true;
     c->has_length = false;
@@ -295,12 +298,11 @@ static int ap_conn_fill_nb(ApConn* c)
     return -1;
 }
 
-static int ap_conn_fill_wait(ApConn* c, uint32_t timeout_ms, bool allow_ctrl, bool check_cancel)
+static int ap_conn_fill_until(ApConn* c, uint32_t deadline_ms, bool allow_ctrl, bool check_cancel)
 {
     if (c->pos < c->len) {
         return 0;
     }
-    uint32_t start = ap_now_ms();
     for (;;) {
         if (check_cancel) {
             if ((s_active_job && s_active_job->cancel) ||
@@ -319,7 +321,7 @@ static int ap_conn_fill_wait(ApConn* c, uint32_t timeout_ms, bool allow_ctrl, bo
         if (r < 0) {
             return -1;
         }
-        if ((ap_now_ms() - start) >= timeout_ms) {
+        if ((int32_t)(ap_now_ms() - deadline_ms) >= 0) {
             errno = ETIMEDOUT;
             return -1;
         }
@@ -331,32 +333,24 @@ static int ap_conn_fill_wait(ApConn* c, uint32_t timeout_ms, bool allow_ctrl, bo
 static int ap_send_all(int fd, const void* data, size_t len)
 {
     const uint8_t* p = (const uint8_t*)data;
-    uint8_t chunk[512];
-    uint32_t start = ap_now_ms();
+    uint32_t deadline = ap_now_ms() + (s_in_poll_ctrl ? AP_CTRL_POLL_SEND_TIMEOUT_MS : AP_SEND_TIMEOUT_MS);
 
     while (len > 0) {
-        size_t piece = (len < sizeof(chunk)) ? len : sizeof(chunk);
-        memcpy(chunk, p, piece);
-        size_t off = 0;
-        while (off < piece) {
-            ssize_t n = send(fd, chunk + off, piece - off, 0);
-            if (n > 0) {
-                off += (size_t)n;
-                start = ap_now_ms();
-                continue;
-            }
-            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
-                if ((ap_now_ms() - start) >= AP_SEND_TIMEOUT_MS) {
-                    return -1;
-                }
-                ap_pump(false);
-                delay(1);
-                continue;
-            }
-            return -1;
+        ssize_t n = send(fd, p, len, 0);
+        if (n > 0) {
+            p += (size_t)n;
+            len -= (size_t)n;
+            continue;
         }
-        p += piece;
-        len -= piece;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+            if ((int32_t)(ap_now_ms() - deadline) >= 0) {
+                return -1;
+            }
+            ap_pump(false);
+            delay(1);
+            continue;
+        }
+        return -1;
     }
     return 0;
 }
@@ -405,12 +399,12 @@ static bool ap_send_http(
 // =====================================================
 // Chunked / Content-Length body reader
 // =====================================================
-static int ap_read_line_wait(ApConn* c, char* out, size_t out_len, uint32_t timeout_ms, bool allow_ctrl, bool check_cancel)
+static int ap_read_line_until(ApConn* c, char* out, size_t out_len, uint32_t deadline_ms, bool allow_ctrl, bool check_cancel)
 {
     size_t n = 0;
     bool ovf = false;
     for (;;) {
-        if (ap_conn_fill_wait(c, timeout_ms, allow_ctrl, check_cancel) != 0) {
+        if (ap_conn_fill_until(c, deadline_ms, allow_ctrl, check_cancel) != 0) {
             return -1;
         }
         char ch = (char)c->buf[c->pos++];
@@ -432,18 +426,18 @@ static int ap_read_line_wait(ApConn* c, char* out, size_t out_len, uint32_t time
     return ovf ? -2 : (int)n;
 }
 
-static int ap_body_read(ApConn* c, uint8_t* out, size_t n, uint32_t timeout_ms, bool allow_ctrl, bool check_cancel)
+static int ap_body_read_until(ApConn* c, uint8_t* out, size_t n, uint32_t deadline_ms, bool allow_ctrl, bool check_cancel)
 {
     if (c->body_eof) {
         return 0;
     }
     if (c->chunked && c->remaining == 0) {
         char line[256];
-        if (c->in_chunks && ap_read_line_wait(c, line, sizeof(line), timeout_ms, allow_ctrl, check_cancel) < 0) {
+        if (c->in_chunks && ap_read_line_until(c, line, sizeof(line), deadline_ms, allow_ctrl, check_cancel) != 0) {
             c->body_broken = true;
             return -1;
         }
-        if (ap_read_line_wait(c, line, sizeof(line), timeout_ms, allow_ctrl, check_cancel) < 0) {
+        if (ap_read_line_until(c, line, sizeof(line), deadline_ms, allow_ctrl, check_cancel) < 0) {
             c->body_broken = true;
             return -1;
         }
@@ -460,7 +454,7 @@ static int ap_body_read(ApConn* c, uint8_t* out, size_t n, uint32_t timeout_ms, 
         c->in_chunks = true;
         if (sz == 0) {
             for (;;) {
-                int tr = ap_read_line_wait(c, line, sizeof(line), timeout_ms, allow_ctrl, check_cancel);
+                int tr = ap_read_line_until(c, line, sizeof(line), deadline_ms, allow_ctrl, check_cancel);
                 if (tr < 0) {
                     c->body_broken = true;
                     return -1;
@@ -478,7 +472,7 @@ static int ap_body_read(ApConn* c, uint8_t* out, size_t n, uint32_t timeout_ms, 
         c->body_eof = true;
         return 0;
     }
-    if (ap_conn_fill_wait(c, timeout_ms, allow_ctrl, check_cancel) != 0) {
+    if (ap_conn_fill_until(c, deadline_ms, allow_ctrl, check_cancel) != 0) {
         c->body_broken = true;
         return -1;
     }
@@ -498,12 +492,22 @@ static int ap_body_read(ApConn* c, uint8_t* out, size_t n, uint32_t timeout_ms, 
     return (int)take;
 }
 
+static int ap_body_read(ApConn* c, uint8_t* out, size_t n, uint32_t timeout_ms, bool allow_ctrl, bool check_cancel)
+{
+    return ap_body_read_until(c, out, n, ap_now_ms() + timeout_ms, allow_ctrl, check_cancel);
+}
+
+struct ApExactReader {
+    ApConn* conn;
+    uint32_t deadline_ms;
+};
+
 static int ap_body_read_exact(void* ctx, uint8_t* buf, size_t n)
 {
-    ApConn* c = (ApConn*)ctx;
+    ApExactReader* r = (ApExactReader*)ctx;
     size_t got = 0;
     while (got < n) {
-        int k = ap_body_read(c, buf + got, n - got, AP_CTRL_BODY_TIMEOUT_MS, false, false);
+        int k = ap_body_read_until(r->conn, buf + got, n - got, r->deadline_ms, false, false);
         if (k <= 0) {
             return -1;
         }
@@ -512,7 +516,7 @@ static int ap_body_read_exact(void* ctx, uint8_t* buf, size_t n)
     return (int)n;
 }
 
-static void ap_drain_body_limited(ApConn* c, size_t max_bytes)
+static void ap_drain_body_limited(ApConn* c, size_t max_bytes, uint32_t timeout_ms)
 {
     if (c->body_eof || c->body_broken) {
         if (!c->body_eof) {
@@ -520,6 +524,7 @@ static void ap_drain_body_limited(ApConn* c, size_t max_bytes)
         }
         return;
     }
+    uint32_t deadline = ap_now_ms() + timeout_ms;
     uint8_t tmp[512];
     size_t drained = 0;
     while (!c->body_eof && drained < max_bytes) {
@@ -527,7 +532,7 @@ static void ap_drain_body_limited(ApConn* c, size_t max_bytes)
         if (want > sizeof(tmp)) {
             want = sizeof(tmp);
         }
-        int k = ap_body_read(c, tmp, want, 1500U, false, false);
+        int k = ap_body_read_until(c, tmp, want, deadline, false, false);
         if (k <= 0) {
             break;
         }
@@ -566,17 +571,6 @@ static void ap_process_header_line(ApConn* c, char* line, bool ovf)
         c->length_valid = !c->has_length && v[0] >= '0' && v[0] <= '9' && errno == 0 && end && *end == '\0' && val >= 0;
         c->remaining = val;
         c->has_length = true;
-    } else if (strcasecmp(line, "Content-Type") == 0) {
-        snprintf(c->content_type, sizeof(c->content_type), "%s", v);
-        // Strip optional "; charset=..." parameters
-        char* semi = strchr(c->content_type, ';');
-        if (semi) {
-            *semi = '\0';
-        }
-        size_t len = strlen(c->content_type);
-        while (len > 0 && (c->content_type[len - 1] == ' ' || c->content_type[len - 1] == '\t')) {
-            c->content_type[--len] = '\0';
-        }
     } else if (strcasecmp(line, "Transfer-Encoding") == 0) {
         if (c->transfer_encoding || !ap_te_ends_chunked(v)) {
             c->te_invalid = true;
@@ -686,7 +680,7 @@ static void ap_filter_init(ApFilter* f, const ipp_request_t* req)
     f->req = req;
     f->idx = ipp_find_index(req, IPP_TAG_OPERATION, "requested-attributes");
     f->all = (f->idx < 0);
-    for (int i = f->idx; i >= 0 && i < req->nattrs && (i == f->idx || req->attrs[i].name_len == 0); i++) {
+    for (int i = f->idx; i >= 0 && i < req->nattrs && (i == f->idx || (req->attrs[i].name_len == 0 && req->attrs[i].group == IPP_TAG_OPERATION && !req->attrs[i].group_start)); i++) {
         const ipp_attr_t* a = &req->attrs[i];
         bool job_query = (req->op == IPP_OP_GET_JOB_ATTRIBUTES || req->op == IPP_OP_GET_JOBS);
         if (ipp_attr_is(a, "all") ||
@@ -704,7 +698,7 @@ static bool ap_want(const ApFilter* f, const char* name)
     if (f->all && !explicit_only) {
         return true;
     }
-    for (int i = f->idx; i >= 0 && i < f->req->nattrs && (i == f->idx || f->req->attrs[i].name_len == 0); i++) {
+    for (int i = f->idx; i >= 0 && i < f->req->nattrs && (i == f->idx || (f->req->attrs[i].name_len == 0 && f->req->attrs[i].group == IPP_TAG_OPERATION && !f->req->attrs[i].group_start)); i++) {
         if (ipp_attr_is(&f->req->attrs[i], name)) {
             return true;
         }
@@ -723,6 +717,17 @@ static void ap_uri_for(const ApConn* c, char* out, size_t n, const char* scheme,
         } else {
             snprintf(out, n, "%s://%u.%u.%u.%u%s", scheme, ip[0], ip[1], ip[2], ip[3], path);
         }
+    }
+}
+
+static void ap_web_uri(char* out, size_t n, const char* path)
+{
+    IPAddress ip = WiFi.localIP();
+    uint16_t port = s_bridge.web_port ? s_bridge.web_port : 80;
+    if (port != 80) {
+        snprintf(out, n, "http://%u.%u.%u.%u:%u%s", ip[0], ip[1], ip[2], ip[3], (unsigned)port, path);
+    } else {
+        snprintf(out, n, "http://%u.%u.%u.%u%s", ip[0], ip[1], ip[2], ip[3], path);
     }
 }
 
@@ -776,6 +781,7 @@ static int ap_printer_state(bool* out_ready, bool* out_busy, uint8_t* out_alerts
     bool busy = (s_bridge.is_usb_job_active && s_bridge.is_usb_job_active()) ||
                 (s_active_job && s_active_job->state == AP_JOB_PROCESSING);
     uint8_t alerts = s_bridge.get_hw_alert_flags ? s_bridge.get_hw_alert_flags() : 0;
+    alerts &= (AP_HW_ALERT_PAPER_EMPTY | AP_HW_ALERT_ERROR);
     if (out_ready) {
         *out_ready = ready;
     }
@@ -797,12 +803,16 @@ static void ap_add_printer_attrs(ipp_out_t* o, const ApConn* c, const ApFilter* 
     static const char* const kFormats[]       = {"application/octet-stream", "image/pwg-raster", "image/urf", NULL};
     static const char* const kFeatures[]      = {"airprint-1.4", "ipp-everywhere", NULL};
     static const char* const kVersions[]      = {"1.0", "1.1", "2.0", "2.1", NULL};
-    static const char* const kJobCreate[]     = {"job-name", NULL};
+    static const char* const kJobCreate[]     = {
+        "copies", "finishings", "job-name", "media", "media-col",
+        "multiple-document-handling", "orientation-requested", "output-bin",
+        "print-color-mode", "print-content-optimize", "print-quality",
+        "print-rendering-intent", "printer-resolution", "sides", NULL
+    };
     static const char* const kMediaColSup[]   = {
         "media-bottom-margin", "media-left-margin", "media-right-margin", "media-size",
         "media-size-name", "media-source", "media-top-margin", "media-type", NULL
     };
-    static const char* const kMediaNames[]    = {hp_xqx_papers[0].pwg, hp_xqx_papers[1].pwg, NULL};
     static const char* const kPwgDocTypes[]   = {"sgray_8", NULL};
     static const char* const kSidesSup[]      = {"one-sided", NULL};
     static const char* const kUrfSup[]        = {"V1.4", "CP1", "W8", "RS600", "MT1", "PQ3-4-5", NULL};
@@ -873,8 +883,11 @@ static void ap_add_printer_attrs(ipp_out_t* o, const ApConn* c, const ApFilter* 
         ipp_out_strs(o, IPP_TAG_KEYWORD, "media-col-supported", kMediaColSup);
     if (W("media-default"))
         ipp_out_str(o, IPP_TAG_KEYWORD, "media-default", hp_xqx_papers[0].pwg);
-    if (W("media-ready"))
-        ipp_out_strs(o, IPP_TAG_KEYWORD, "media-ready", kMediaNames);
+    if (W("media-ready")) {
+        for (int i = 0; i < HP_XQX_NUM_PAPERS; i++) {
+            ipp_out_str(o, IPP_TAG_KEYWORD, i ? NULL : "media-ready", hp_xqx_papers[i].pwg);
+        }
+    }
     if (W("media-size-supported")) {
         for (int i = 0; i < HP_XQX_NUM_PAPERS; i++) {
             ipp_out_coll_begin(o, i ? NULL : "media-size-supported");
@@ -887,8 +900,11 @@ static void ap_add_printer_attrs(ipp_out_t* o, const ApConn* c, const ApFilter* 
     }
     if (W("media-source-supported"))
         ipp_out_str(o, IPP_TAG_KEYWORD, "media-source-supported", "auto");
-    if (W("media-supported"))
-        ipp_out_strs(o, IPP_TAG_KEYWORD, "media-supported", kMediaNames);
+    if (W("media-supported")) {
+        for (int i = 0; i < HP_XQX_NUM_PAPERS; i++) {
+            ipp_out_str(o, IPP_TAG_KEYWORD, i ? NULL : "media-supported", hp_xqx_papers[i].pwg);
+        }
+    }
     if (W("media-type-supported"))
         ipp_out_str(o, IPP_TAG_KEYWORD, "media-type-supported", "stationery");
     if (W("multiple-document-handling-supported"))
@@ -945,7 +961,7 @@ static void ap_add_printer_attrs(ipp_out_t* o, const ApConn* c, const ApFilter* 
     if (W("printer-config-change-date-time"))
         ipp_out_date(o, "printer-config-change-date-time", s_start_time);
     if (W("printer-config-change-time"))
-        ipp_out_int(o, IPP_TAG_INTEGER, "printer-config-change-time", 0);
+        ipp_out_int(o, IPP_TAG_INTEGER, "printer-config-change-time", 1);
     if (W("printer-current-time"))
         ipp_out_date(o, "printer-current-time", now);
     if (W("printer-device-id"))
@@ -953,9 +969,7 @@ static void ap_add_printer_attrs(ipp_out_t* o, const ApConn* c, const ApFilter* 
     if (W("printer-geo-location"))
         ipp_out_raw(o, IPP_TAG_UNKNOWN, "printer-geo-location", NULL, 0);
     if (W("printer-icons")) {
-        IPAddress ip = WiFi.localIP();
-        snprintf(uri, sizeof(uri), "http://%u.%u.%u.%u:%u/icon.png",
-                 ip[0], ip[1], ip[2], ip[3], (unsigned)s_bridge.web_port);
+        ap_web_uri(uri, sizeof(uri), "/icon.png");
         ipp_out_str(o, IPP_TAG_URI, "printer-icons", uri);
     }
     if (W("printer-info"))
@@ -969,8 +983,7 @@ static void ap_add_printer_attrs(ipp_out_t* o, const ApConn* c, const ApFilter* 
     if (W("printer-make-and-model"))
         ipp_out_str(o, IPP_TAG_TEXT, "printer-make-and-model", s_bridge.make_model ? s_bridge.make_model : "HP LaserJet P1006");
     if (W("printer-more-info")) {
-        IPAddress ip = WiFi.localIP();
-        snprintf(uri, sizeof(uri), "http://%u.%u.%u.%u/status", ip[0], ip[1], ip[2], ip[3]);
+        ap_web_uri(uri, sizeof(uri), "/status");
         ipp_out_str(o, IPP_TAG_URI, "printer-more-info", uri);
     }
     if (W("printer-name"))
@@ -988,7 +1001,7 @@ static void ap_add_printer_attrs(ipp_out_t* o, const ApConn* c, const ApFilter* 
     if (W("printer-state-change-date-time"))
         ipp_out_date(o, "printer-state-change-date-time", s_start_time);
     if (W("printer-state-change-time"))
-        ipp_out_int(o, IPP_TAG_INTEGER, "printer-state-change-time", 0);
+        ipp_out_int(o, IPP_TAG_INTEGER, "printer-state-change-time", 1);
     if (W("printer-state-message")) {
         const char* msg = !ready ? "Printer not ready"
                           : (alerts & AP_HW_ALERT_PAPER_EMPTY) ? "Out of paper"
@@ -1018,8 +1031,7 @@ static void ap_add_printer_attrs(ipp_out_t* o, const ApConn* c, const ApFilter* 
     if (W("printer-supply-description"))
         ipp_out_raw(o, IPP_TAG_NOVALUE, "printer-supply-description", NULL, 0);
     if (W("printer-supply-info-uri")) {
-        IPAddress ip = WiFi.localIP();
-        snprintf(uri, sizeof(uri), "http://%u.%u.%u.%u/status", ip[0], ip[1], ip[2], ip[3]);
+        ap_web_uri(uri, sizeof(uri), "/status");
         ipp_out_str(o, IPP_TAG_URI, "printer-supply-info-uri", uri);
     }
     if (W("printer-up-time"))
@@ -1441,7 +1453,7 @@ static int ap_check_job_request(const ipp_request_t* req, ipp_out_t* unsup, cons
 
 static bool ap_attr_id_listed(const ipp_request_t* req, int idx, int id)
 {
-    for (int i = idx; i < req->nattrs && (i == idx || req->attrs[i].name_len == 0); i++) {
+    for (int i = idx; i < req->nattrs && (i == idx || (req->attrs[i].name_len == 0 && req->attrs[i].group == IPP_TAG_OPERATION && !req->attrs[i].group_start)); i++) {
         if (ipp_attr_int(&req->attrs[i], -1) == id) {
             return true;
         }
@@ -1695,7 +1707,7 @@ static int ap_run_document(int slot, ApJob* j, const char** message)
             bool bad_data = (r == RASTER_ERR_UNSUPPORTED || r == RASTER_ERR_FORMAT);
             j->reason = bad_data ? "document-unprintable-error" : "aborted-by-system";
             status = (r == RASTER_ERR_IO && p.input_failed) ? IPP_BAD_REQUEST
-                     : (bad_data && j->impressions == 0) ? IPP_DOCUMENT_FORMAT_NOT_SUPPORTED
+                     : (r == RASTER_ERR_UNSUPPORTED && j->impressions == 0) ? IPP_DOCUMENT_FORMAT_NOT_SUPPORTED
                      : IPP_DOCUMENT_FORMAT_ERROR;
         } else {
             j->reason = "printer-stopped";
@@ -1714,11 +1726,6 @@ static int ap_run_document(int slot, ApJob* j, const char** message)
 static void ap_handle_ipp(int slot, bool allow_print)
 {
     ApConn* c = &s_conns[slot];
-    if (c->te_invalid || (c->has_length && !c->length_valid) || (c->chunked && c->has_length)) {
-        c->keep_alive = false;
-        ap_send_http(c, "400 Bad Request", "text/plain", NULL, "invalid length or transfer encoding", 35);
-        return;
-    }
 
     if (c->expect_continue && !c->body_eof) {
         if (ap_send_all(c->fd, "HTTP/1.1 100 Continue\r\n\r\n", 25) != 0) {
@@ -1740,7 +1747,11 @@ static void ap_handle_ipp(int slot, bool allow_print)
     ipp_out_init(&unsup);
     ipp_out_init(&body);
 
-    int status = ipp_request_read(req, ap_body_read_exact, c);
+    ApExactReader exact_rd = {
+        c,
+        ap_now_ms() + (allow_print ? AP_CTRL_BODY_TIMEOUT_MS : AP_CTRL_POLL_BODY_TIMEOUT_MS)
+    };
+    int status = ipp_request_read(req, ap_body_read_exact, &exact_rd);
     bool ver_ok = (req->major == 1 || req->major == 2) && req->minor <= 1;
     uint8_t major = ver_ok ? req->major : 1;
     uint8_t minor = ver_ok ? req->minor : 1;
@@ -1837,8 +1848,12 @@ static void ap_handle_ipp(int slot, bool allow_print)
                 int run_st = ap_run_document(slot, j, &message);
                 status = (run_st == IPP_OK && check_st == IPP_OK_IGNORED) ? IPP_OK_IGNORED : run_st;
                 if (!c->body_eof) {
+                    if (j->state == AP_JOB_COMPLETED) {
+                        ap_drain_body_limited(c, AP_SUCCESS_DRAIN_BYTES, AP_SUCCESS_DRAIN_TIMEOUT_MS);
+                    } else {
+                        c->keep_alive = false;
+                    }
                     skip_drain = true;
-                    c->keep_alive = false;
                 }
             } else {
                 status = check_st;
@@ -1850,9 +1865,13 @@ static void ap_handle_ipp(int slot, bool allow_print)
 
         case IPP_OP_SEND_DOCUMENT: {
             ApJob* j = ap_job_find(job_id);
-            if (!ipp_find(req, IPP_TAG_OPERATION, "last-document")) {
+            const ipp_attr_t* last_doc = ipp_find(req, IPP_TAG_OPERATION, "last-document");
+            if (!last_doc || last_doc->tag != IPP_TAG_BOOLEAN || last_doc->value_len != 1) {
                 status = IPP_BAD_REQUEST;
-                message = "Missing last-document";
+                message = "Missing or invalid last-document";
+            } else if (last_doc->value[0] == 0) {
+                status = IPP_MULTIPLE_DOCUMENT_JOBS_NOT_SUPPORTED;
+                message = "Multiple document jobs not supported";
             } else if (!j) {
                 status = IPP_NOT_FOUND;
             } else if (j->state != AP_JOB_PENDING || j->opening) {
@@ -1872,8 +1891,12 @@ static void ap_handle_ipp(int slot, bool allow_print)
                 j->opening = true;
                 status = ap_run_document(slot, j, &message);
                 if (!c->body_eof) {
+                    if (j->state == AP_JOB_COMPLETED) {
+                        ap_drain_body_limited(c, AP_SUCCESS_DRAIN_BYTES, AP_SUCCESS_DRAIN_TIMEOUT_MS);
+                    } else {
+                        c->keep_alive = false;
+                    }
                     skip_drain = true;
-                    c->keep_alive = false;
                 }
             }
             if (j) {
@@ -2007,7 +2030,8 @@ static void ap_handle_ipp(int slot, bool allow_print)
     ipp_out_end(&out);
 
     if (!skip_drain) {
-        ap_drain_body_limited(c, allow_print ? 65536U : 4096U);
+        ap_drain_body_limited(c, allow_print ? 65536U : 4096U,
+                              allow_print ? AP_DRAIN_TIMEOUT_MS : AP_CTRL_POLL_BODY_TIMEOUT_MS);
     }
     if (out.oom || body.oom || unsup.oom) {
         c->keep_alive = false;
@@ -2026,22 +2050,29 @@ static void ap_handle_ipp(int slot, bool allow_print)
 static void ap_handle_request(int slot, bool allow_print)
 {
     ApConn* c = &s_conns[slot];
+    if (c->te_invalid || (c->has_length && !c->length_valid) || (c->chunked && c->has_length)) {
+        c->keep_alive = false;
+        ap_send_http(c, "400 Bad Request", "text/plain", NULL, "invalid length or transfer encoding", 35);
+        return;
+    }
+
+    uint32_t drain_timeout = allow_print ? AP_DRAIN_TIMEOUT_MS : AP_CTRL_POLL_BODY_TIMEOUT_MS;
     bool is_post = (strcmp(c->method, "POST") == 0);
     bool is_get = (strcmp(c->method, "GET") == 0 || strcmp(c->method, "HEAD") == 0);
 
     if (is_post && (strcmp(c->path, "/") == 0 || strncmp(c->path, "/ipp", 4) == 0)) {
         ap_handle_ipp(slot, allow_print);
     } else if (is_get && strcmp(c->path, "/icon.png") == 0) {
-        ap_drain_body_limited(c, 4096U);
+        ap_drain_body_limited(c, 4096U, drain_timeout);
         ap_send_http(c, "200 OK", "image/png", "Cache-Control: max-age=86400\r\n", ICON_PNG, sizeof(ICON_PNG));
     } else if (is_get && strcmp(c->path, "/") == 0) {
-        ap_drain_body_limited(c, 4096U);
-        IPAddress ip = WiFi.localIP();
-        char extra[96];
-        snprintf(extra, sizeof(extra), "Location: http://%u.%u.%u.%u/status\r\n", ip[0], ip[1], ip[2], ip[3]);
+        ap_drain_body_limited(c, 4096U, drain_timeout);
+        char url[96], extra[128];
+        ap_web_uri(url, sizeof(url), "/status");
+        snprintf(extra, sizeof(extra), "Location: %s\r\n", url);
         ap_send_http(c, "302 Found", "text/plain", extra, "", 0);
     } else {
-        ap_drain_body_limited(c, 4096U);
+        ap_drain_body_limited(c, 4096U, drain_timeout);
         c->keep_alive = false;
         ap_send_http(c, "404 Not Found", "text/plain", NULL, "not found", 9);
     }
@@ -2107,7 +2138,6 @@ static void ap_poll_slots(bool allow_print)
 {
     ap_accept_new();
     ap_expire_pending();
-    uint32_t now = ap_now_ms();
 
     for (int i = 0; i < AP_MAX_CONNS; i++) {
         if (i == s_active_slot || s_conns[i].fd < 0) {
@@ -2121,13 +2151,17 @@ static void ap_poll_slots(bool allow_print)
         }
         if (r == 0) {
             uint32_t idle_limit = c->req_started ? AP_HDR_TIMEOUT_MS : AP_IDLE_TIMEOUT_MS;
-            if ((now - c->last_active_ms) >= idle_limit) {
+            if ((int32_t)(ap_now_ms() - c->last_active_ms) >= (int32_t)idle_limit) {
                 ap_close_conn(c);
             }
             continue;
         }
         ap_handle_request(i, allow_print);
-        if (!s_running || !c->keep_alive || c->fd < 0) {
+        if (!s_running) {
+            ap_close_conn(c);
+            break;
+        }
+        if (!c->keep_alive || c->fd < 0) {
             ap_close_conn(c);
         } else {
             ap_reset_req(c);
@@ -2145,6 +2179,12 @@ bool airprint_server_start(const AirPrintBridge* bridge)
         return false;
     }
     s_bridge = *bridge;
+    if (s_bridge.ipp_port == 0) {
+        s_bridge.ipp_port = 631;
+    }
+    if (s_bridge.web_port == 0) {
+        s_bridge.web_port = 80;
+    }
     s_bridge_valid = true;
 
     if (s_running) {
@@ -2196,6 +2236,12 @@ bool airprint_server_start(const AirPrintBridge* bridge)
 
 void airprint_server_stop(void)
 {
+    if (s_active_job) {
+        s_active_job->cancel = true;
+    }
+    if (s_bridge_valid && s_bridge.request_cancel) {
+        s_bridge.request_cancel();
+    }
     if (s_listen_fd >= 0) {
         close(s_listen_fd);
         s_listen_fd = -1;

@@ -227,7 +227,8 @@ int raster_decode(raster_read_fn read, void *ctx, const raster_cb_t *cb, void *u
                     ret = RASTER_ERR_IO;
                     break;
                 }
-                // ph[0] bits per pixel, ph[1] colour space, ph[2] duplex,
+                // ph[0] bits per pixel, ph[1] colour space (0=sGray, 1=sRGB,
+                // 3=AdobeRGB, 4=DeviceW, 5=DeviceRGB), ph[2] duplex,
                 // ph[3] quality, ph[12..23] width, height, dpi
                 raster_page_t pg = {
                     .page = pages + 1,
@@ -236,9 +237,15 @@ int raster_decode(raster_read_fn read, void *ctx, const raster_cb_t *cb, void *u
                     .dpi = (int)be32(ph + 20),
                     .bytes_pp = ph[0] / 8,
                 };
-                if ((ph[0] != 8 && ph[0] != 24) || pg.width <= 0 || pg.height <= 0 || pg.dpi <= 0 ||
+                bool urf_fmt_ok = (ph[0] == 8 && (ph[1] == 0 || ph[1] == 4)) ||
+                                  (ph[0] == 24 && (ph[1] == 1 || ph[1] == 3 || ph[1] == 5));
+                if (!urf_fmt_ok) {
+                    ret = RASTER_ERR_UNSUPPORTED;
+                    break;
+                }
+                if (pg.width <= 0 || pg.height <= 0 || pg.dpi <= 0 ||
                     pg.width > 20000 || pg.height > 30000) {
-                    ret = ph[0] != 8 && ph[0] != 24 ? RASTER_ERR_UNSUPPORTED : RASTER_ERR_FORMAT;
+                    ret = RASTER_ERR_FORMAT;
                     break;
                 }
                 if ((ret = decode_page(r, &pg, cb, user, &line_buf, &line_cap)) != 0)
