@@ -18,6 +18,11 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
+//
+// Revision History:
+//   v39:
+//     - Opt: Increase initial ipp_out_t capacity in put() from 1024 to 4096 bytes (PSRAM)
+//            to eliminate 2 reallocs on every Get-Printer-Attributes response.
 #include "ipp.h"
 #include "ap_mem.h"
 
@@ -27,7 +32,8 @@
 
 #define IPP_MAX_ATTR_SECTION (32 * 1024)
 #define IPP_MAX_OUT_BUF      (64 * 1024)
-#define IPP_TAG_MAX_DELIM    0x0a // IANA IPP delimiter tags: 0x01..0x0a (RFC 8010 + PWG 5100.5/5100.22)
+#define IPP_OUT_INIT_CAP     4096       // v39: fits typical Get-Printer-Attributes without realloc
+#define IPP_TAG_MAX_DELIM    0x0a       // IANA IPP delimiter tags: 0x01..0x0a (RFC 8010 + PWG 5100.5/5100.22)
 
 // --- request ----------------------------------------------------------------
 
@@ -282,7 +288,7 @@ static void put(ipp_out_t *o, const void *data, size_t n)
         return;
     }
     if (o->len + n > o->cap) {
-        size_t cap = o->cap ? o->cap : 1024;
+        size_t cap = o->cap ? o->cap : IPP_OUT_INIT_CAP;
         while (cap < o->len + n)
             cap *= 2;
         if (cap > IPP_MAX_OUT_BUF)

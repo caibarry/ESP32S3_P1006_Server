@@ -2,6 +2,22 @@
 // Adapted from OnelongX/ESP32-S3-PrintServer (MIT License) for cooperative
 // single-threaded execution inside Arduino-ESP32 Core 4.0.0 loopTask.
 //
+// Revision History:
+//   v39:
+//     - Fix: airprint_server_stop() now immediately cancels any idle AP_JOB_PENDING job,
+//            and s_start_us is initialized once so restarts never break ap_expire_pending().
+//     - Fix: Skip draining/sending IPP response if server stopped mid-job (avoids 5s stall).
+//     - Fix: printer-icons URI now explicitly targets Port 631 (/icon.png) via ap_ipp_http_uri().
+//     - Fix: Send-Document checks printer readiness before printing and preserves AP_JOB_PENDING
+//            on transient IPP_BUSY so AirPrint retries succeed.
+//     - Fix: Auto-correct s_start_time after NTP sync and track printer-state-change-time/date-time.
+//     - Fix: Harden HTTP parsing (trim trailing Host whitespace, return 431 on oversized headers,
+//            strict 3-token request line & HTTP/1.x check, strict hex chunk size, strtol job-uri).
+//     - Fix: RFC 8011 conformance (Get-Jobs limit <= 0 -> BAD_REQUEST, Cancel-My-Jobs no match ->
+//            NOT_FOUND, ap_check_job_request checks group_start).
+//     - Opt: Allocate ipp_request_t in PSRAM (AP_MALLOC_BULK) to preserve Internal DRAM.
+//     - Opt: Add time budget + round-robin cursor to poll_control and absolute header deadline.
+//
 // Supported IPP operations:
 //   Get-Printer-Attributes, Validate-Job, Create-Job, Send-Document,
 //   Print-Job, Close-Job, Cancel-Job, Cancel-My-Jobs, Get-Job-Attributes,
@@ -18,6 +34,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <stdarg.h>
@@ -37,26 +54,28 @@
 #include "ipp.h"
 #include "raster.h"
 
-#define AP_MAX_CONNS            8
-#define AP_MAX_JOBS             8
-#define AP_CONN_BUF_SIZE        2048
-#define AP_IDLE_TIMEOUT_MS          15000U
-#define AP_HDR_TIMEOUT_MS           2000U
-#define AP_CTRL_BODY_TIMEOUT_MS     2000U
+#define AP_MAX_CONNS                 8
+#define AP_MAX_JOBS                  8
+#define AP_CONN_BUF_SIZE             2048
+#define AP_IDLE_TIMEOUT_MS           15000U
+#define AP_HDR_TIMEOUT_MS            2000U
+#define AP_CTRL_BODY_TIMEOUT_MS      2000U
 #define AP_CTRL_POLL_BODY_TIMEOUT_MS 500U
 #define AP_CTRL_POLL_SEND_TIMEOUT_MS 500U
-#define AP_DOC_BODY_TIMEOUT_MS      30000U
-#define AP_SEND_TIMEOUT_MS          5000U
-#define AP_DRAIN_TIMEOUT_MS         1500U
-#define AP_SUCCESS_DRAIN_BYTES      256U
-#define AP_SUCCESS_DRAIN_TIMEOUT_MS 300U
-#define AP_CTRL_POLL_MS             30U
-#define AP_PENDING_TIMEOUT_S    60
-#define AP_MAX_HDR_LINE         512
-#define AP_MAX_HEADERS          48
+#define AP_CTRL_POLL_BUDGET_MS       100U   // v39: cap single poll_control slice during active printing
+#define AP_DOC_BODY_TIMEOUT_MS       30000U
+#define AP_SEND_TIMEOUT_MS           5000U
+#define AP_DRAIN_TIMEOUT_MS          1500U
+#define AP_SUCCESS_DRAIN_BYTES       256U
+#define AP_SUCCESS_DRAIN_TIMEOUT_MS  300U
+#define AP_CTRL_POLL_MS              30U
+#define AP_PENDING_TIMEOUT_S         60
+#define AP_MAX_HDR_LINE              512
+#define AP_MAX_HEADERS               48
+#define AP_NTP_VALID_EPOCH           1700000000LL // v39: threshold to detect NTP sync
 
-#define AP_HW_ALERT_PAPER_EMPTY 0x01U
-#define AP_HW_ALERT_ERROR       0x02U
+#define AP_HW_ALERT_PAPER_EMPTY      0x01U
+#define AP_HW_ALERT_ERROR            0x02U
 
 enum {
     AP_JOB_PENDING    = 3,
@@ -95,6 +114,7 @@ struct ApConn {
     size_t pos;
     size_t len;
     uint32_t last_active_ms;
+    uint32_t req_start_ms; // v39: absolute header start time (anti-slowloris)
 
     // Incremental HTTP header state
     bool req_started;
@@ -118,6 +138,7 @@ struct ApConn {
     bool length_valid;
     bool transfer_encoding;
     bool te_invalid;
+    bool hdr_too_large; // v39: distinct 431 error for oversized header line
     bool chunked;
     bool expect_continue;
     int64_t remaining;
@@ -143,9 +164,14 @@ static bool s_in_poll = false;
 static uint32_t s_jobs_completed = 0;
 static int s_active_page = 0;
 static int s_active_line_pct = 0;
+static bool s_clock_inited = false;        // v39: preserve monotonic uptime across restarts
 static time_t s_start_time = 0;
 static int64_t s_start_us = 0;
+static time_t s_state_change_time = 0;     // v39: track printer-state transitions
+static int32_t s_state_change_uptime = 1;
+static int s_last_printer_state = -1;
 static uint32_t s_last_ctrl_poll_ms = 0;
+static int s_ctrl_poll_cursor = 0;         // v39: round-robin cursor for poll_control fairness
 
 // =====================================================
 // Utility helpers
@@ -163,6 +189,19 @@ static uint32_t ap_now_ms(void)
 static int32_t ap_uptime(void)
 {
     return (int32_t)((ap_now_us() - s_start_us) / 1000000LL) + 1;
+}
+
+// v39: Backfill wall-clock timestamps once NTP finishes syncing after boot.
+static void ap_sync_ntp_clock(time_t now)
+{
+    if ((int64_t)s_start_time < AP_NTP_VALID_EPOCH && (int64_t)now >= AP_NTP_VALID_EPOCH) {
+        int32_t up = ap_uptime();
+        time_t boot_t = now - (time_t)(up > 1 ? up - 1 : 0);
+        s_start_time = boot_t;
+        if ((int64_t)s_state_change_time < AP_NTP_VALID_EPOCH) {
+            s_state_change_time = boot_t + (time_t)(s_state_change_uptime > 1 ? s_state_change_uptime - 1 : 0);
+        }
+    }
 }
 
 static void ap_logf(const char* fmt, ...)
@@ -226,6 +265,7 @@ static bool ap_te_ends_chunked(const char* v)
 static void ap_reset_req(ApConn* c)
 {
     c->req_started = false;
+    c->req_start_ms = 0;
     c->hdr_done = false;
     c->hdr_count = 0;
     c->req_line[0] = '\0';
@@ -245,6 +285,7 @@ static void ap_reset_req(ApConn* c)
     c->length_valid = false;
     c->transfer_encoding = false;
     c->te_invalid = false;
+    c->hdr_too_large = false;
     c->chunked = false;
     c->expect_continue = false;
     c->remaining = 0;
@@ -305,7 +346,8 @@ static int ap_conn_fill_until(ApConn* c, uint32_t deadline_ms, bool allow_ctrl, 
     }
     for (;;) {
         if (check_cancel) {
-            if ((s_active_job && s_active_job->cancel) ||
+            if (!s_running ||
+                (s_active_job && s_active_job->cancel) ||
                 (s_bridge_valid && s_bridge.is_cancel_requested && s_bridge.is_cancel_requested())) {
                 if (s_active_job) {
                     s_active_job->cancel = true;
@@ -441,6 +483,12 @@ static int ap_body_read_until(ApConn* c, uint8_t* out, size_t n, uint32_t deadli
             c->body_broken = true;
             return -1;
         }
+        // v39: RFC 9112 requires 1*HEXDIG (reject leading space, '+', '-', or "0x" prefix)
+        if (!isxdigit((unsigned char)line[0]) ||
+            (line[0] == '0' && (line[1] == 'x' || line[1] == 'X'))) {
+            c->body_broken = true;
+            return -1;
+        }
         char* end = NULL;
         errno = 0;
         long long sz = strtoll(line, &end, 16);
@@ -550,7 +598,8 @@ static void ap_drain_body_limited(ApConn* c, size_t max_bytes, uint32_t timeout_
 static void ap_process_header_line(ApConn* c, char* line, bool ovf)
 {
     if (ovf) {
-        c->te_invalid = true;
+        // v39: report 431 Request Header Fields Too Large instead of mislabeling as TE error
+        c->hdr_too_large = true;
         return;
     }
     char* v = strchr(line, ':');
@@ -588,10 +637,53 @@ static void ap_process_header_line(ApConn* c, char* line, bool ovf)
             c->keep_alive = true;
         }
     } else if (strcasecmp(line, "Host") == 0) {
-        if (strlen(v) < sizeof(c->host)) {
-            snprintf(c->host, sizeof(c->host), "%s", v);
+        // v39: trim trailing OWS so generated IPP/HTTP URIs never contain spaces
+        size_t hlen = strlen(v);
+        while (hlen > 0 && (v[hlen - 1] == ' ' || v[hlen - 1] == '\t')) {
+            hlen--;
+        }
+        if (hlen > 0 && hlen < sizeof(c->host)) {
+            memcpy(c->host, v, hlen);
+            c->host[hlen] = '\0';
         }
     }
+}
+
+// v39: Strict request-line parser ("METHOD SP REQUEST-TARGET SP HTTP/1.x")
+static bool ap_parse_request_line(ApConn* c)
+{
+    const char* s = c->req_line;
+    const char* sp1 = strchr(s, ' ');
+    if (!sp1 || sp1 == s) {
+        return false;
+    }
+    size_t mlen = (size_t)(sp1 - s);
+    if (mlen >= sizeof(c->method)) {
+        return false;
+    }
+    const char* p = sp1 + 1;
+    const char* sp2 = strchr(p, ' ');
+    if (!sp2 || sp2 == p) {
+        return false;
+    }
+    size_t plen = (size_t)(sp2 - p);
+    if (plen >= sizeof(c->path)) {
+        return false;
+    }
+    const char* ver = sp2 + 1;
+    if (strcmp(ver, "HTTP/1.1") == 0) {
+        c->http10 = false;
+    } else if (strcmp(ver, "HTTP/1.0") == 0) {
+        c->http10 = true;
+    } else {
+        return false;
+    }
+    memcpy(c->method, s, mlen);
+    c->method[mlen] = '\0';
+    memcpy(c->path, p, plen);
+    c->path[plen] = '\0';
+    c->keep_alive = !c->http10;
+    return true;
 }
 
 static int ap_try_parse_headers(ApConn* c)
@@ -612,21 +704,18 @@ static int ap_try_parse_headers(ApConn* c)
                 if (!c->req_started && (ch == '\r' || ch == '\n')) {
                     continue;
                 }
-                c->req_started = true;
+                if (!c->req_started) {
+                    c->req_started = true;
+                    c->req_start_ms = ap_now_ms();
+                }
                 if (ch == '\r') {
                     continue;
                 }
                 if (ch == '\n') {
                     c->req_line[c->req_line_len] = '\0';
-                    if (c->req_line_ovf || c->req_line_len == 0) {
+                    if (c->req_line_ovf || c->req_line_len == 0 || !ap_parse_request_line(c)) {
                         return -1;
                     }
-                    char ver[16] = "";
-                    if (sscanf(c->req_line, "%7s %127s %15s", c->method, c->path, ver) < 2) {
-                        return -1;
-                    }
-                    c->http10 = (strcmp(ver, "HTTP/1.0") == 0);
-                    c->keep_alive = !c->http10;
                     c->req_line_done = true;
                     continue;
                 }
@@ -720,6 +809,26 @@ static void ap_uri_for(const ApConn* c, char* out, size_t n, const char* scheme,
     }
 }
 
+// v39: Build HTTP URI pointing specifically to this IPP server port (e.g., Port 631 /icon.png).
+static void ap_ipp_http_uri(const ApConn* c, char* out, size_t n, const char* path)
+{
+    uint16_t port = s_bridge.ipp_port ? s_bridge.ipp_port : 631;
+    if (c->host[0] != '\0') {
+        if (strchr(c->host, ':') != NULL || port == 80) {
+            snprintf(out, n, "http://%s%s", c->host, path);
+        } else {
+            snprintf(out, n, "http://%s:%u%s", c->host, (unsigned)port, path);
+        }
+    } else {
+        IPAddress ip = WiFi.localIP();
+        if (port == 80) {
+            snprintf(out, n, "http://%u.%u.%u.%u%s", ip[0], ip[1], ip[2], ip[3], path);
+        } else {
+            snprintf(out, n, "http://%u.%u.%u.%u:%u%s", ip[0], ip[1], ip[2], ip[3], (unsigned)port, path);
+        }
+    }
+}
+
 static void ap_web_uri(char* out, size_t n, const char* path)
 {
     IPAddress ip = WiFi.localIP();
@@ -791,10 +900,14 @@ static int ap_printer_state(bool* out_ready, bool* out_busy, uint8_t* out_alerts
     if (out_alerts) {
         *out_alerts = alerts;
     }
-    if (!ready) {
-        return 5; // stopped
+    int state = !ready ? 5 : (busy ? 4 : 3); // 5=stopped, 4=processing, 3=idle
+    // v39: record state transition timestamps
+    if (s_last_printer_state >= 0 && state != s_last_printer_state) {
+        s_state_change_uptime = ap_uptime();
+        s_state_change_time = time(NULL);
     }
-    return busy ? 4 : 3; // processing : idle
+    s_last_printer_state = state;
+    return state;
 }
 
 static void ap_add_printer_attrs(ipp_out_t* o, const ApConn* c, const ApFilter* f)
@@ -828,6 +941,7 @@ static void ap_add_printer_attrs(ipp_out_t* o, const ApConn* c, const ApFilter* 
     uint8_t alerts = 0;
     int pstate = ap_printer_state(&ready, &busy, &alerts);
     time_t now = time(NULL);
+    ap_sync_ntp_clock(now); // v39: sync boot/state timestamps once NTP is valid
     char uri[160];
 
 #define W(name) ap_want(f, name)
@@ -969,7 +1083,8 @@ static void ap_add_printer_attrs(ipp_out_t* o, const ApConn* c, const ApFilter* 
     if (W("printer-geo-location"))
         ipp_out_raw(o, IPP_TAG_UNKNOWN, "printer-geo-location", NULL, 0);
     if (W("printer-icons")) {
-        ap_web_uri(uri, sizeof(uri), "/icon.png");
+        // v39: point to Port 631 where /icon.png is served
+        ap_ipp_http_uri(c, uri, sizeof(uri), "/icon.png");
         ipp_out_str(o, IPP_TAG_URI, "printer-icons", uri);
     }
     if (W("printer-info"))
@@ -999,9 +1114,9 @@ static void ap_add_printer_attrs(ipp_out_t* o, const ApConn* c, const ApFilter* 
     if (W("printer-state"))
         ipp_out_int(o, IPP_TAG_ENUM, "printer-state", pstate);
     if (W("printer-state-change-date-time"))
-        ipp_out_date(o, "printer-state-change-date-time", s_start_time);
+        ipp_out_date(o, "printer-state-change-date-time", s_state_change_time);
     if (W("printer-state-change-time"))
-        ipp_out_int(o, IPP_TAG_INTEGER, "printer-state-change-time", 1);
+        ipp_out_int(o, IPP_TAG_INTEGER, "printer-state-change-time", s_state_change_uptime);
     if (W("printer-state-message")) {
         const char* msg = !ready ? "Printer not ready"
                           : (alerts & AP_HW_ALERT_PAPER_EMPTY) ? "Out of paper"
@@ -1320,7 +1435,7 @@ static bool ap_media_col_supported(const ipp_request_t* req, int begin, int* end
     bool ok = false, closed = false;
     for (int i = begin; i < req->nattrs && !closed; i++) {
         const ipp_attr_t* a = &req->attrs[i];
-        if (a->group != IPP_TAG_JOB || (i > begin && a->name_len != 0)) {
+        if (a->group != IPP_TAG_JOB || (i > begin && (a->name_len != 0 || a->group_start))) {
             break;
         }
         last = i;
@@ -1423,7 +1538,8 @@ static int ap_check_job_request(const ipp_request_t* req, ipp_out_t* unsup, cons
             ok = (strcmp(name, "media-col") == 0) && ap_media_col_supported(req, i, &end);
         } else {
             for (int j = i; j < req->nattrs; j++) {
-                if (j > i && (req->attrs[j].name_len != 0 || req->attrs[j].group != IPP_TAG_JOB)) {
+                // v39: also break on group_start for consistency with ap_filter_init
+                if (j > i && (req->attrs[j].name_len != 0 || req->attrs[j].group != IPP_TAG_JOB || req->attrs[j].group_start)) {
                     break;
                 }
                 if (!ap_template_value_supported(name, &req->attrs[j])) {
@@ -1461,6 +1577,40 @@ static bool ap_attr_id_listed(const ipp_request_t* req, int idx, int id)
     return false;
 }
 
+// v39: Strict integer parsing for trailing job-id segment in job-uri
+static int ap_parse_job_uri_id(const char* juri)
+{
+    if (!juri || !juri[0]) {
+        return 0;
+    }
+    size_t len = strlen(juri);
+    while (len > 0 && juri[len - 1] == '/') {
+        len--;
+    }
+    if (len == 0) {
+        return 0;
+    }
+    size_t pos = len;
+    while (pos > 0 && juri[pos - 1] != '/') {
+        pos--;
+    }
+    const char* seg = juri + pos;
+    size_t seg_len = len - pos;
+    if (seg_len == 0 || seg_len > 10 || !isdigit((unsigned char)seg[0])) {
+        return 0;
+    }
+    char num[12];
+    memcpy(num, seg, seg_len);
+    num[seg_len] = '\0';
+    char* end = NULL;
+    errno = 0;
+    long v = strtol(num, &end, 10);
+    if (errno != 0 || !end || *end != '\0' || v <= 0 || v > INT_MAX) {
+        return 0;
+    }
+    return (int)v;
+}
+
 // =====================================================
 // Raster -> HP XQX JBIG1 -> USB Spooler pipeline
 // =====================================================
@@ -1478,7 +1628,8 @@ struct ApPipe {
 
 static bool ap_pipe_canceled(const ApPipe* p)
 {
-    if (p->job->cancel) {
+    if (!s_running || p->job->cancel) {
+        p->job->cancel = true;
         return true;
     }
     if (s_bridge.is_cancel_requested && s_bridge.is_cancel_requested()) {
@@ -1628,14 +1779,19 @@ static int ap_pipe_page_end(void* user, const raster_page_t* pg)
     return 0;
 }
 
-static int ap_run_document(int slot, ApJob* j, const char** message)
+// v39: abort_on_busy=false for Send-Document preserves AP_JOB_PENDING so AirPrint retries work.
+static int ap_run_document(int slot, ApJob* j, bool abort_on_busy, const char** message)
 {
     ApConn* c = &s_conns[slot];
     uint32_t start_ms = ap_now_ms();
 
     if (!s_bridge.usb_job_begin || !s_bridge.usb_job_begin(c->peer_ip)) {
-        j->reason = "printer-stopped";
-        ap_job_finish(j, AP_JOB_ABORTED);
+        if (abort_on_busy) {
+            j->reason = "printer-stopped";
+            ap_job_finish(j, AP_JOB_ABORTED);
+        } else {
+            j->opening = false;
+        }
         *message = "Printer is busy or unavailable";
         return IPP_BUSY;
     }
@@ -1671,7 +1827,7 @@ static int ap_run_document(int slot, ApJob* j, const char** message)
         }
     }
 
-    canceled = j->cancel || (s_bridge.is_cancel_requested && s_bridge.is_cancel_requested());
+    canceled = !s_running || j->cancel || (s_bridge.is_cancel_requested && s_bridge.is_cancel_requested());
     j->closing = true;
     uint32_t duration_ms = ap_now_ms() - start_ms;
 
@@ -1735,12 +1891,14 @@ static void ap_handle_ipp(int slot, bool allow_print)
         c->expect_continue = false;
     }
 
-    ipp_request_t* req = (ipp_request_t*)calloc(1, sizeof(*req));
+    // v39: place ipp_request_t (~6 KB) in PSRAM to preserve Internal DRAM
+    ipp_request_t* req = (ipp_request_t*)AP_MALLOC_BULK(sizeof(*req));
     if (!req) {
         c->keep_alive = false;
         ap_send_http(c, "500 Internal Server Error", "text/plain", NULL, "", 0);
         return;
     }
+    memset(req, 0, sizeof(*req));
 
     ipp_out_t out, unsup, body;
     ipp_out_init(&out);
@@ -1792,10 +1950,7 @@ static void ap_handle_ipp(int slot, bool allow_print)
         if (!job_id) {
             char juri[160];
             ipp_attr_str(ipp_find(req, IPP_TAG_OPERATION, "job-uri"), juri, sizeof(juri));
-            const char* slash = strrchr(juri, '/');
-            if (slash) {
-                job_id = atoi(slash + 1);
-            }
+            job_id = ap_parse_job_uri_id(juri); // v39: strict job-uri ID parsing
         }
 
         switch (req->op) {
@@ -1845,10 +2000,10 @@ static void ap_handle_ipp(int slot, bool allow_print)
             j->opening = (req->op == IPP_OP_PRINT_JOB);
             snprintf(j->format, sizeof(j->format), "%s", fmt[0] ? fmt : "application/octet-stream");
             if (req->op == IPP_OP_PRINT_JOB) {
-                int run_st = ap_run_document(slot, j, &message);
+                int run_st = ap_run_document(slot, j, true, &message);
                 status = (run_st == IPP_OK && check_st == IPP_OK_IGNORED) ? IPP_OK_IGNORED : run_st;
                 if (!c->body_eof) {
-                    if (j->state == AP_JOB_COMPLETED) {
+                    if (s_running && j->state == AP_JOB_COMPLETED) {
                         ap_drain_body_limited(c, AP_SUCCESS_DRAIN_BYTES, AP_SUCCESS_DRAIN_TIMEOUT_MS);
                     } else {
                         c->keep_alive = false;
@@ -1866,6 +2021,8 @@ static void ap_handle_ipp(int slot, bool allow_print)
         case IPP_OP_SEND_DOCUMENT: {
             ApJob* j = ap_job_find(job_id);
             const ipp_attr_t* last_doc = ipp_find(req, IPP_TAG_OPERATION, "last-document");
+            bool ready = false, busy = false;
+            ap_printer_state(&ready, &busy, NULL);
             if (!last_doc || last_doc->tag != IPP_TAG_BOOLEAN || last_doc->value_len != 1) {
                 status = IPP_BAD_REQUEST;
                 message = "Missing or invalid last-document";
@@ -1879,7 +2036,13 @@ static void ap_handle_ipp(int slot, bool allow_print)
                 message = "Job does not accept documents";
             } else if (!ap_format_supported(fmt)) {
                 status = IPP_DOCUMENT_FORMAT_NOT_SUPPORTED;
-            } else if (!allow_print || (s_bridge.is_usb_job_active && s_bridge.is_usb_job_active())) {
+            } else if (!ready) {
+                // v39: check printer readiness before attempting USB lock
+                status = IPP_NOT_ACCEPTING_JOBS;
+                message = "Printer not ready";
+                skip_drain = true;
+                c->keep_alive = false;
+            } else if (!allow_print || busy) {
                 status = IPP_BUSY;
                 message = "Printer is busy";
                 skip_drain = true;
@@ -1889,9 +2052,10 @@ static void ap_handle_ipp(int slot, bool allow_print)
                     snprintf(j->format, sizeof(j->format), "%s", fmt);
                 }
                 j->opening = true;
-                status = ap_run_document(slot, j, &message);
+                // v39: abort_on_busy=false keeps PENDING state if USB lock transiently busy
+                status = ap_run_document(slot, j, false, &message);
                 if (!c->body_eof) {
-                    if (j->state == AP_JOB_COMPLETED) {
+                    if (s_running && j->state == AP_JOB_COMPLETED) {
                         ap_drain_body_limited(c, AP_SUCCESS_DRAIN_BYTES, AP_SUCCESS_DRAIN_TIMEOUT_MS);
                     } else {
                         c->keep_alive = false;
@@ -1927,9 +2091,7 @@ static void ap_handle_ipp(int slot, bool allow_print)
             }
             if (j && (req->op == IPP_OP_CANCEL_JOB || strcmp(j->user, cancel_user) == 0)) {
                 if (ap_job_done(j) || j->closing) {
-                    if (req->op == IPP_OP_CANCEL_JOB) {
-                        status = IPP_NOT_POSSIBLE;
-                    }
+                    status = (req->op == IPP_OP_CANCEL_JOB) ? IPP_NOT_POSSIBLE : IPP_NOT_FOUND;
                 } else {
                     j->cancel = true;
                     if (j->state == AP_JOB_PENDING && !j->opening) {
@@ -1939,6 +2101,9 @@ static void ap_handle_ipp(int slot, bool allow_print)
                     }
                     ap_logf("[IPP] 收到取消工作請求：#%d\n", j->id);
                 }
+            } else if (req->op == IPP_OP_CANCEL_MY_JOBS) {
+                // v39: RFC 8011 requires client-error-not-found when no matching active job exists
+                status = IPP_NOT_FOUND;
             }
             break;
         }
@@ -1965,6 +2130,11 @@ static void ap_handle_ipp(int slot, bool allow_print)
             bool my_jobs = ap_attr_bool(ipp_find(req, IPP_TAG_OPERATION, "my-jobs"), false);
             if (ids >= 0 && (which[0] || limit_attr)) {
                 status = IPP_CONFLICTING_ATTRIBUTES;
+                break;
+            }
+            // v39: RFC 8011 limit is integer(1:MAX)
+            if (limit_attr && limit <= 0) {
+                status = IPP_BAD_REQUEST;
                 break;
             }
             if (my_jobs && !user[0]) {
@@ -2015,6 +2185,17 @@ static void ap_handle_ipp(int slot, bool allow_print)
         }
     }
 
+    // v39: If server stopped mid-request (e.g. OTA/disconnect), skip drain/send to avoid 5s stall.
+    if (!s_running) {
+        c->keep_alive = false;
+        ipp_out_free(&out);
+        ipp_out_free(&unsup);
+        ipp_out_free(&body);
+        ipp_request_free(req);
+        free(req);
+        return;
+    }
+
     ipp_out_header(&out, major, minor, (uint16_t)status, req->request_id);
     ipp_out_group(&out, IPP_TAG_OPERATION);
     ipp_out_str(&out, IPP_TAG_CHARSET, "attributes-charset", "utf-8");
@@ -2050,6 +2231,11 @@ static void ap_handle_ipp(int slot, bool allow_print)
 static void ap_handle_request(int slot, bool allow_print)
 {
     ApConn* c = &s_conns[slot];
+    if (c->hdr_too_large) {
+        c->keep_alive = false;
+        ap_send_http(c, "431 Request Header Fields Too Large", "text/plain", NULL, "header too large", 16);
+        return;
+    }
     if (c->te_invalid || (c->has_length && !c->length_valid) || (c->chunked && c->has_length)) {
         c->keep_alive = false;
         ap_send_http(c, "400 Bad Request", "text/plain", NULL, "invalid length or transfer encoding", 35);
@@ -2139,7 +2325,14 @@ static void ap_poll_slots(bool allow_print)
     ap_accept_new();
     ap_expire_pending();
 
-    for (int i = 0; i < AP_MAX_CONNS; i++) {
+    uint32_t slice_start_ms = ap_now_ms();
+    int start_idx = allow_print ? 0 : s_ctrl_poll_cursor;
+
+    for (int step = 0; step < AP_MAX_CONNS; step++) {
+        int i = (start_idx + step) % AP_MAX_CONNS;
+        if (!allow_print) {
+            s_ctrl_poll_cursor = (i + 1) % AP_MAX_CONNS;
+        }
         if (i == s_active_slot || s_conns[i].fd < 0) {
             continue;
         }
@@ -2150,8 +2343,12 @@ static void ap_poll_slots(bool allow_print)
             continue;
         }
         if (r == 0) {
-            uint32_t idle_limit = c->req_started ? AP_HDR_TIMEOUT_MS : AP_IDLE_TIMEOUT_MS;
-            if ((int32_t)(ap_now_ms() - c->last_active_ms) >= (int32_t)idle_limit) {
+            // v39: enforce absolute header completion deadline once request starts
+            uint32_t now = ap_now_ms();
+            bool expired = c->req_started
+                ? ((int32_t)(now - c->req_start_ms) >= (int32_t)AP_HDR_TIMEOUT_MS)
+                : ((int32_t)(now - c->last_active_ms) >= (int32_t)AP_IDLE_TIMEOUT_MS);
+            if (expired) {
                 ap_close_conn(c);
             }
             continue;
@@ -2166,6 +2363,10 @@ static void ap_poll_slots(bool allow_print)
         } else {
             ap_reset_req(c);
             c->last_active_ms = ap_now_ms();
+        }
+        // v39: cap control-poll duration so stalled peers cannot starve the active print pipeline
+        if (!allow_print && (ap_now_ms() - slice_start_ms) >= AP_CTRL_POLL_BUDGET_MS) {
+            break;
         }
     }
 }
@@ -2226,8 +2427,15 @@ bool airprint_server_start(const AirPrintBridge* bridge)
 
     s_listen_fd = fd;
     s_running = true;
-    s_start_time = time(NULL);
-    s_start_us = ap_now_us();
+    // v39: keep s_start_us monotonic across stop/start cycles so job timestamps remain valid
+    if (!s_clock_inited) {
+        s_start_us = ap_now_us();
+        s_start_time = time(NULL);
+        s_state_change_time = s_start_time;
+        s_state_change_uptime = 1;
+        s_last_printer_state = -1;
+        s_clock_inited = true;
+    }
 
     ap_logf("[IPP] AirPrint / IPP 伺服器已啟動，Port %u（/ipp/print）。\n",
             (unsigned)(s_bridge.ipp_port ? s_bridge.ipp_port : 631));
@@ -2238,6 +2446,10 @@ void airprint_server_stop(void)
 {
     if (s_active_job) {
         s_active_job->cancel = true;
+        // v39: finish idle pending jobs immediately so restarts never leave a stuck job
+        if (s_active_job->state == AP_JOB_PENDING && !s_active_job->opening) {
+            ap_job_finish(s_active_job, AP_JOB_CANCELED);
+        }
     }
     if (s_bridge_valid && s_bridge.request_cancel) {
         s_bridge.request_cancel();

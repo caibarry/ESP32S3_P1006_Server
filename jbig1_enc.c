@@ -20,6 +20,11 @@
 // SOFTWARE.
 // Clean-room MIT streaming ITU-T T.82 (JBIG1) QM-coder encoder.
 // Produces D=0, P=1, MX=16, ORDER=0x03 (ILEAVE|SMID), OPTIONS=0x5c (LRLTWO|TPDON|TPBON|DPON, matches foo2xqx) with SDNORM.
+//
+// Revision History:
+//   v39:
+//     - Opt: Remove redundant per-byte e->failed branch inside jbig1_enc_row() hot loop
+//            (bid_byte() already short-circuits when failed; saves ~8M branches per A4 page).
 #include "jbig1_enc.h"
 #include "ap_mem.h"
 
@@ -399,10 +404,8 @@ int jbig1_enc_row(jbig1_enc_t *e, const uint8_t *row_bits)
         uint32_t h1 = 0;
         uint32_t h2 = (uint32_t)prev[0] << 8;
 
+        // v39: hot loop skips per-byte e->failed check (bid_byte already guards failed state)
         for (int byte_i = 0; byte_i < bytes - 1; byte_i++) {
-            if (e->failed)
-                break;
-
             if (row_bits)
                 h1 |= row_bits[byte_i];
             h2 |= prev[byte_i + 1];

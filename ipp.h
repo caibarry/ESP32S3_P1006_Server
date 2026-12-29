@@ -20,6 +20,12 @@
 // SOFTWARE.
 // Minimal IPP/1.1-2.0 message codec (RFC 8010): request parsing and
 // response building. Portable C, used on the ESP32 and in the host harness.
+//
+// Revision History:
+//   v39:
+//     - Fix: Increase IPP_MAX_ATTRS from 160 to 256 so clients sending large
+//            requested-attributes lists or multiple IPP collections are accepted
+//            (ipp_request_t is allocated in PSRAM via AP_MALLOC_BULK).
 #pragma once
 
 #include <stdbool.h>
@@ -120,7 +126,7 @@ typedef struct {
     uint16_t value_len;
 } ipp_attr_t;
 
-#define IPP_MAX_ATTRS 160
+#define IPP_MAX_ATTRS 256       // v39: raised from 160 for complex collections/requested-attributes
 
 typedef struct {
     uint8_t major, minor;

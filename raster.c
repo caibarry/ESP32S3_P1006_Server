@@ -24,6 +24,14 @@
 //     n < 128 : the next pixel is repeated n + 1 times
 //     n = 128 : the rest of the line is white
 //     n > 128 : 257 - n literal pixels follow
+//
+// Revision History:
+//   v39:
+//     - Opt: Enable GCC -O2 optimization for RLE decode loop.
+//     - Opt: Free old line_buf before growing it to avoid peak (old + new) allocation;
+//            allocate reader_t with AP_MALLOC_FAST fallback AP_MALLOC_BULK, and PWG header
+//            buffer in PSRAM (AP_MALLOC_BULK).
+//     - Fix: Validate PWG RaS2 cupsBitsPerColor (== 8) and cupsColorOrder (== 0 chunky).
 #include "raster.h"
 
 #include "ap_mem.h"
@@ -31,6 +39,10 @@
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC optimize("O2")
+#endif
 
 #define PWG_HEADER_SIZE 1796
 
@@ -90,12 +102,15 @@ AP_HOT static int decode_page(reader_t *r, const raster_page_t *pg, const raster
     const int bpp = pg->bytes_pp;
     const size_t line_bytes = (size_t)pg->width * (size_t)bpp;
     if (*line_cap < line_bytes) {
-        uint8_t *nl = AP_MALLOC_FAST(line_bytes);
+        // v39: release previous buffer first to avoid holding old + new simultaneously
+        free(*line_buf);
+        *line_buf = NULL;
+        *line_cap = 0;
+        uint8_t *nl = (uint8_t *)AP_MALLOC_FAST(line_bytes);
         if (!nl)
-            nl = AP_MALLOC_BULK(line_bytes);  // internal RAM is tight with AP/mDNS/NAPT
+            nl = (uint8_t *)AP_MALLOC_BULK(line_bytes); // internal RAM is tight with AP/mDNS/NAPT
         if (!nl)
             return RASTER_ERR_NOMEM;
-        free(*line_buf);
         *line_buf = nl;
         *line_cap = line_bytes;
     }
@@ -190,9 +205,13 @@ int raster_decode(raster_read_fn read, void *ctx, const raster_cb_t *cb, void *u
 {
     if (!read || !cb)
         return RASTER_ERR_FORMAT;
-    reader_t *r = calloc(1, sizeof(*r));
+    // v39: prefer fast internal RAM with PSRAM fallback for 4 KB stream reader
+    reader_t *r = (reader_t *)AP_MALLOC_FAST(sizeof(*r));
+    if (!r)
+        r = (reader_t *)AP_MALLOC_BULK(sizeof(*r));
     if (!r)
         return RASTER_ERR_NOMEM;
+    memset(r, 0, sizeof(*r));
     r->read = read;
     r->ctx = ctx;
 
@@ -256,7 +275,7 @@ int raster_decode(raster_read_fn read, void *ctx, const raster_cb_t *cb, void *u
             }
         }
     } else if (memcmp(magic, "RaS2", 4) == 0) {
-        uint8_t *ph = malloc(PWG_HEADER_SIZE);
+        uint8_t *ph = (uint8_t *)AP_MALLOC_BULK(PWG_HEADER_SIZE);
         if (!ph)
             ret = RASTER_ERR_NOMEM;
         while (ph) {
@@ -268,7 +287,8 @@ int raster_decode(raster_read_fn read, void *ctx, const raster_cb_t *cb, void *u
                 break;
             }
             uint32_t xres = be32(ph + 276), yres = be32(ph + 280);
-            uint32_t bits_pp = be32(ph + 388), cspace = be32(ph + 400);
+            uint32_t bits_pc = be32(ph + 384), bits_pp = be32(ph + 388);
+            uint32_t corder = be32(ph + 396), cspace = be32(ph + 400);
             raster_page_t pg = {
                 .page = pages + 1,
                 .width = (int)be32(ph + 372),
@@ -276,8 +296,11 @@ int raster_decode(raster_read_fn read, void *ctx, const raster_cb_t *cb, void *u
                 .dpi = (int)xres,
                 .bytes_pp = (int)bits_pp / 8,
             };
+            // v39: verify cupsBitsPerColor == 8 and cupsColorOrder == 0 (chunky)
             // supported: sgray_8 (colour space 18, 8 bpp), srgb_8 (19, 24 bpp)
-            if (!((cspace == 18 && bits_pp == 8) || (cspace == 19 && bits_pp == 24)) || xres != yres) {
+            if (bits_pc != 8 || corder != 0 ||
+                !((cspace == 18 && bits_pp == 8) || (cspace == 19 && bits_pp == 24)) ||
+                xres != yres) {
                 ret = RASTER_ERR_UNSUPPORTED;
                 break;
             }
