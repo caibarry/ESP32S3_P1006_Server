@@ -2,7 +2,6 @@
 
 將 **HP LaserJet P1006** USB 雷射印表機轉為具備 **PC 端 Port 9100 RAW** 與 **手機端 AirPrint / IPP Everywhere（Port 631）** 雙通道的無線網路列印伺服器。
 
-> 本倉庫設定為 **Private**，因此包含冷啟動韌體檔 `p1006_fw.h`。**若未來改為 Public，請務必先將 `p1006_fw.h` 加入 `.gitignore` 並從 Git 歷史中移除。**
 
 ---
 
