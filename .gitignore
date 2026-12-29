@@ -1,5 +1,6 @@
 # 本機敏感設定（Wi-Fi 憑證與控制 Token，切勿提交）
 secrets.h
+p1006_fw.h
 
 # 編譯輸出與 Web OTA 韌體映像（請改放 GitHub Releases）
 *.bin
