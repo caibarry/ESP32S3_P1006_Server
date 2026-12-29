@@ -18,13 +18,12 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
+//
 // Clean-room MIT streaming ITU-T T.82 (JBIG1) QM-coder encoder.
 // Produces D=0, P=1, MX=16, ORDER=0x03 (ILEAVE|SMID), OPTIONS=0x5c (LRLTWO|TPDON|TPBON|DPON, matches foo2xqx) with SDNORM.
 //
-// Revision History:
-//   v39:
-//     - Opt: Remove redundant per-byte e->failed branch inside jbig1_enc_row() hot loop
-//            (bid_byte() already short-circuits when failed; saves ~8M branches per A4 page).
+// v40 更新：
+//  - 利用 prev_all_zero 旗標將全白列（row_bits == NULL）LTP 判斷由 O(row_bytes) 降為 O(1)。
 #include "jbig1_enc.h"
 #include "ap_mem.h"
 
@@ -309,6 +308,7 @@ int jbig1_enc_init(jbig1_enc_t *e, int width, int height, uint32_t l0, jbig1_emi
     if (!e->prev_row)
         return -1;
     memset(e->prev_row, 0, (size_t)e->row_bytes);
+    e->prev_all_zero = true;
     e->bid_buf = (uint8_t *)AP_MALLOC_BULK(JBIG1_CHUNK_SIZE + 4u);
     e->bid_cap = JBIG1_CHUNK_SIZE;
     if (!e->bid_buf) {
@@ -334,6 +334,7 @@ int jbig1_enc_reset(jbig1_enc_t *e)
     e->failed = false;
     e->finished = false;
     e->ltp_old = false;
+    e->prev_all_zero = true;
     e->bid_used = 0;
     memset(e->prev_row, 0, (size_t)e->row_bytes);
     qm_init_stripe(e, true);
@@ -381,13 +382,8 @@ int jbig1_enc_row(jbig1_enc_t *e, const uint8_t *row_bits)
             ltp = (bytes == 1 || memcmp(row_bits, e->prev_row, (size_t)(bytes - 1)) == 0) &&
                   (((row_bits[bytes - 1] ^ e->prev_row[bytes - 1]) & tail_mask) == 0);
         } else {
-            ltp = true;
-            for (int i = 0; i < bytes; i++) {
-                if (e->prev_row[i] != 0) {
-                    ltp = false;
-                    break;
-                }
-            }
+            // prev_all_zero == true 保證 prev_row 全為 0，達成 O(1) 全白列 LTP 判定
+            ltp = e->prev_all_zero;
         }
     }
 
@@ -404,8 +400,10 @@ int jbig1_enc_row(jbig1_enc_t *e, const uint8_t *row_bits)
         uint32_t h1 = 0;
         uint32_t h2 = (uint32_t)prev[0] << 8;
 
-        // v39: hot loop skips per-byte e->failed check (bid_byte already guards failed state)
         for (int byte_i = 0; byte_i < bytes - 1; byte_i++) {
+            if (e->failed)
+                break;
+
             if (row_bits)
                 h1 |= row_bits[byte_i];
             h2 |= prev[byte_i + 1];
@@ -451,8 +449,10 @@ int jbig1_enc_row(jbig1_enc_t *e, const uint8_t *row_bits)
             if (row_bits) {
                 memcpy(e->prev_row, row_bits, (size_t)bytes);
                 e->prev_row[bytes - 1] &= tail_mask;
+                e->prev_all_zero = false;
             } else {
                 memset(e->prev_row, 0, (size_t)bytes);
+                e->prev_all_zero = true;
             }
         }
     }
@@ -486,5 +486,6 @@ void jbig1_enc_free(jbig1_enc_t *e)
     e->bid_buf = NULL;
     e->bid_cap = 0;
     e->bid_used = 0;
+    e->prev_all_zero = false;
     e->failed = true;
 }

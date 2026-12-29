@@ -24,27 +24,16 @@
 // with FastRes 1200 (VIDEO_BPP=2, 1200x600) Floyd-Steinberg dithering,
 // foo2xqx-aligned printable margin clipping, and Big-Endian XQX (",XQX") wire framing.
 //
-// Revision History:
-//   v39:
-//     - Opt: Enable GCC -O2 optimization for hot dithering loop (matches jbig1_enc.c).
-//     - Opt: Keep right-neighbor diffusion error in register (err_right), eliminating all
-//            err_cur writes and lazy err_cur memsets.
-//     - Opt: Accumulate 4 pixels per byte before storing to cur_row; conserve quantization
-//            remainder (e1 = qerr - e7 - e3 - e5); cache prev_lum in RGB midtone branch.
-//     - Fix: Support mixed paper sizes across pages in a multi-page job by pre-sizing row
-//            buffers to max paper width and re-initializing JBIG1 when paper changes.
-//     - Fix: Set j->failed = true on any JBIG1 encode/finish failure; use int64_t in
-//            hp_xqx_paper_for() to avoid 32-bit overflow.
+// v40 更新：
+//  - xqx_dither_row() 移除易因白像素 continue 漏 flush 的位元組累積器，改直接寫入內部 DRAM cur_row。
+//  - hp_xqx_paper_for() 尺寸計算升級 int64_t 防溢位。
+//  - hp_xqx_page_line() / hp_xqx_page_end() 於 JBIG1 編碼錯誤時明確鎖定 j->failed = true。
 #include "hp_xqx.h"
 #include "jbig1_enc.h"
 #include "ap_mem.h"
 
 #include <stdlib.h>
 #include <string.h>
-
-#if defined(__GNUC__) && !defined(__clang__)
-#pragma GCC optimize("O2")
-#endif
 
 #define STRIPE_L0 128
 #define UEL "\033%-12345X"
@@ -108,41 +97,31 @@ int hp_xqx_paper_for(int width_px, int height_px, int dpi)
 {
     if (dpi <= 0)
         return 0;
-    // v39: use int64_t to prevent 32-bit multiplication overflow
-    int64_t h = (int64_t)height_px * 2540 / dpi;
+    int64_t h = ((int64_t)height_px * 2540LL) / (int64_t)dpi;
     if (width_px <= 0) {
         int best = 0;
         for (int i = 1; i < HP_XQX_NUM_PAPERS; i++) {
-            if (i64_abs(hp_xqx_papers[i].height - h) < i64_abs(hp_xqx_papers[best].height - h))
+            if (i64_abs((int64_t)hp_xqx_papers[i].height - h) < i64_abs((int64_t)hp_xqx_papers[best].height - h))
                 best = i;
         }
         return best;
     }
-    int64_t w = (int64_t)width_px * 2540 / dpi;
+    int64_t w = ((int64_t)width_px * 2540LL) / (int64_t)dpi;
     if (w > h) {
         int64_t tmp = w;
         w = h;
         h = tmp;
     }
     int best = 0;
-    int64_t best_diff = i64_abs(hp_xqx_papers[0].width - w) + i64_abs(hp_xqx_papers[0].height - h);
+    int64_t best_diff = i64_abs((int64_t)hp_xqx_papers[0].width - w) + i64_abs((int64_t)hp_xqx_papers[0].height - h);
     for (int i = 1; i < HP_XQX_NUM_PAPERS; i++) {
-        int64_t diff = i64_abs(hp_xqx_papers[i].width - w) + i64_abs(hp_xqx_papers[i].height - h);
+        int64_t diff = i64_abs((int64_t)hp_xqx_papers[i].width - w) + i64_abs((int64_t)hp_xqx_papers[i].height - h);
         if (diff < best_diff) {
             best = i;
             best_diff = diff;
         }
     }
     return best;
-}
-
-static void xqx_apply_paper(xqx_job_t *j, int paper)
-{
-    j->paper = paper;
-    j->clip_w600 = clip_w600_tbl[paper];
-    j->width = ((j->clip_w600 * 2) + 127) & ~127;
-    j->height = clip_h600_tbl[paper];
-    j->row_bytes = j->width / 8;
 }
 
 static void put_be32(uint8_t *p, uint32_t v)
@@ -224,30 +203,27 @@ xqx_job_t *hp_xqx_job_begin(const xqx_io_t *io, int dpi, int paper)
         return NULL;
     j->io = *io;
     j->dpi = dpi;
-    xqx_apply_paper(j, paper);
+    j->paper = paper;
+    j->clip_w600 = clip_w600_tbl[paper];
+    int raw_w1200 = j->clip_w600 * 2;
+    j->width = (raw_w1200 + 127) & ~127;
+    j->height = clip_h600_tbl[paper];
+    j->row_bytes = j->width / 8;
     if (j->width < 128 || j->height < 1) {
         free(j);
         return NULL;
     }
 
-    // v39: pre-allocate for widest supported paper so mixed A4/Letter multi-page jobs need no realloc
-    int max_clip_w = clip_w600_tbl[0];
-    for (int i = 1; i < HP_XQX_NUM_PAPERS; i++) {
-        if (clip_w600_tbl[i] > max_clip_w)
-            max_clip_w = clip_w600_tbl[i];
-    }
-    size_t max_row_bytes = (size_t)(((max_clip_w * 2) + 127) & ~127) / 8u;
-    size_t max_err_bytes = (size_t)(max_clip_w + 2) * sizeof(int16_t);
-
-    j->cur_row = (uint8_t *)AP_MALLOC_FAST(max_row_bytes);
+    size_t err_bytes = (size_t)(j->clip_w600 + 2) * sizeof(int16_t);
+    j->cur_row = (uint8_t *)AP_MALLOC_FAST((size_t)j->row_bytes);
     if (!j->cur_row)
-        j->cur_row = (uint8_t *)AP_MALLOC_BULK(max_row_bytes);
-    j->err_cur = (int16_t *)AP_MALLOC_FAST(max_err_bytes);
+        j->cur_row = (uint8_t *)AP_MALLOC_BULK((size_t)j->row_bytes);
+    j->err_cur = (int16_t *)AP_MALLOC_FAST(err_bytes);
     if (!j->err_cur)
-        j->err_cur = (int16_t *)AP_MALLOC_BULK(max_err_bytes);
-    j->err_nxt = (int16_t *)AP_MALLOC_FAST(max_err_bytes);
+        j->err_cur = (int16_t *)AP_MALLOC_BULK(err_bytes);
+    j->err_nxt = (int16_t *)AP_MALLOC_FAST(err_bytes);
     if (!j->err_nxt)
-        j->err_nxt = (int16_t *)AP_MALLOC_BULK(max_err_bytes);
+        j->err_nxt = (int16_t *)AP_MALLOC_BULK(err_bytes);
     if (!j->cur_row || !j->err_cur || !j->err_nxt) {
         free(j->cur_row);
         free(j->err_cur);
@@ -255,9 +231,9 @@ xqx_job_t *hp_xqx_job_begin(const xqx_io_t *io, int dpi, int paper)
         free(j);
         return NULL;
     }
-    memset(j->cur_row, 0, max_row_bytes);
-    memset(j->err_cur, 0, max_err_bytes);
-    memset(j->err_nxt, 0, max_err_bytes);
+    memset(j->cur_row, 0, (size_t)j->row_bytes);
+    memset(j->err_cur, 0, err_bytes);
+    memset(j->err_nxt, 0, err_bytes);
 
     static const char pjl[] =
         UEL "@PJL JOB\n"
@@ -291,18 +267,6 @@ int hp_xqx_page_begin(xqx_job_t *j, int src_w, int src_h, int bpp)
 {
     if (!j || j->open || j->failed || src_w < 1 || src_w > 20000 || src_h < 1 || src_h > 30000 || (bpp != 1 && bpp != 3))
         return -1;
-
-    // v39: adapt paper dimensions on subsequent pages if mixed A4/Letter
-    if (j->pages > 0) {
-        int new_paper = hp_xqx_paper_for(src_w, src_h, j->dpi);
-        if (new_paper != j->paper) {
-            xqx_apply_paper(j, new_paper);
-            if (j->jbig_init) {
-                jbig1_enc_free(&j->jbig);
-                j->jbig_init = false;
-            }
-        }
-    }
 
     if (j->jbig_init) {
         if (jbig1_enc_reset(&j->jbig) != 0) {
@@ -352,8 +316,10 @@ int hp_xqx_page_begin(xqx_job_t *j, int src_w, int src_h, int bpp)
     j->bpp = bpp;
     j->next_y = 0;
     j->lines = 0;
-    memset(j->cur_row, 0, (size_t)j->row_bytes);
-    j->cur_row_dirty = false;
+    if (j->cur_row_dirty) {
+        memset(j->cur_row, 0, (size_t)j->row_bytes);
+        j->cur_row_dirty = false;
+    }
     j->err_cur_dirty = false;
     return 0;
 }
@@ -365,10 +331,10 @@ static inline int rgb_lum(const uint8_t *p)
 
 static inline __attribute__((always_inline)) bool xqx_dither_row(xqx_job_t *j, const uint8_t *px, int limit, int bpp)
 {
-    const int16_t *err_cur = j->err_cur;
+    int16_t *err_cur = j->err_cur;
     int16_t *err_nxt = j->err_nxt;
     uint8_t *cur_row = j->cur_row;
-    const bool cur_err_dirty = j->err_cur_dirty;
+    bool cur_err_dirty = j->err_cur_dirty;
     bool nxt_has_err = false;
     bool row_has_ink = false;
     const int src_w = j->src_w;
@@ -377,116 +343,81 @@ static inline __attribute__((always_inline)) bool xqx_dither_row(xqx_job_t *j, c
     const size_t err_bytes = (size_t)(j->clip_w600 + 2) * sizeof(int16_t);
     const uint8_t *p = px + (size_t)src_x0 * (size_t)bpp;
 
-    // v39: register-cached right error, 4-pixel byte accumulator, and prev_lum cache
-    int err_right = 0;
-    uint8_t out_byte = 0;
-    int prev_lum = -1;
-
     for (int ox = 0; ox < limit; ox++, p += bpp) {
-        int err = (cur_err_dirty ? (int)err_cur[ox + 1] : 0) + err_right;
-        bool skip = false;
-        int lum = 255;
-
+        int err = cur_err_dirty ? err_cur[ox + 1] : 0;
+        int lum;
         if (bpp == 1) {
             lum = (int)p[0];
             if (lum >= 244 && err == 0)
-                skip = true;
+                continue;
         } else {
-            if (p[0] >= 244 && p[1] >= 244 && p[2] >= 244 && err == 0) {
-                skip = true;
-            } else {
-                lum = rgb_lum(p);
-                if (lum >= 244 && err == 0)
-                    skip = true;
-            }
+            if (p[0] >= 244 && p[1] >= 244 && p[2] >= 244 && err == 0)
+                continue;
+            lum = rgb_lum(p);
+            if (lum >= 244 && err == 0)
+                continue;
         }
 
-        if (skip) {
-            err_right = 0;
-            prev_lum = (bpp == 1) ? lum : -1;
+        int val = lum + err;
+        if (val < 0)
+            val = 0;
+        else if (val > 255)
+            val = 255;
+
+        uint8_t bits2;
+        int qerr;
+        if (val < 110) {
+            bits2 = 3u; // 11: full 600-dpi black dot
+            qerr = (lum <= 64) ? 0 : val;
+        } else if (val < 185) {
+            int sx = src_x0 + ox;
+            int left_lum, right_lum;
+            if (bpp == 1) {
+                left_lum = (sx > 0) ? (int)p[-1] : lum;
+                right_lum = (sx + 1 < src_w) ? (int)p[1] : lum;
+            } else {
+                left_lum = (sx > 0) ? rgb_lum(p - 3) : lum;
+                right_lum = (sx + 1 < src_w) ? rgb_lum(p + 3) : lum;
+            }
+            if (left_lum + 16 < right_lum)
+                bits2 = 2u; // 10: left half-dot
+            else if (right_lum + 16 < left_lum)
+                bits2 = 1u; // 01: right half-dot
+            else
+                bits2 = ((ox & 1) ^ line_parity) ? 2u : 1u;
+            qerr = val - 128;
         } else {
-            int val = lum + err;
-            if (val < 0)
-                val = 0;
-            else if (val > 255)
-                val = 255;
-
-            uint8_t bits2;
-            int qerr;
-            if (val < 110) {
-                bits2 = 3u; // 11: full 600-dpi black dot
-                qerr = (lum <= 64) ? 0 : val;
-            } else if (val < 185) {
-                int sx = src_x0 + ox;
-                int left_lum, right_lum;
-                if (bpp == 1) {
-                    left_lum = (sx > 0) ? (int)p[-1] : lum;
-                    right_lum = (sx + 1 < src_w) ? (int)p[1] : lum;
-                } else {
-                    left_lum = (sx > 0) ? ((prev_lum >= 0) ? prev_lum : rgb_lum(p - 3)) : lum;
-                    right_lum = (sx + 1 < src_w) ? rgb_lum(p + 3) : lum;
-                }
-                if (left_lum + 16 < right_lum)
-                    bits2 = 2u; // 10: left half-dot
-                else if (right_lum + 16 < left_lum)
-                    bits2 = 1u; // 01: right half-dot
-                else
-                    bits2 = ((ox & 1) ^ line_parity) ? 2u : 1u;
-                qerr = val - 128;
-            } else {
-                bits2 = 0u; // 00: white
-                qerr = (lum >= 244) ? 0 : (val - 255);
-            }
-
-            if (qerr != 0) {
-                if (!nxt_has_err) {
-                    memset(err_nxt, 0, err_bytes);
-                    nxt_has_err = true;
-                }
-                // v39: conserve full quantization error (e7+e3+e5+e1 == qerr) & skip RAM write for e7
-                int e7 = (qerr * 7) / 16;
-                int e3 = (qerr * 3) / 16;
-                int e5 = (qerr * 5) / 16;
-                int e1 = qerr - e7 - e3 - e5;
-                err_right = e7;
-                err_nxt[ox + 0] += (int16_t)e3;
-                err_nxt[ox + 1] += (int16_t)e5;
-                err_nxt[ox + 2] += (int16_t)e1;
-            } else {
-                err_right = 0;
-            }
-
-            if (bits2)
-                out_byte |= (uint8_t)(bits2 << (6 - ((ox & 3) << 1)));
-            prev_lum = lum;
+            bits2 = 0u; // 00: white
+            qerr = (lum >= 244) ? 0 : (val - 255);
         }
 
-        if ((ox & 3) == 3) {
-            if (out_byte) {
-                if (!row_has_ink) {
-                    if (j->cur_row_dirty)
-                        memset(cur_row, 0, (size_t)j->row_bytes);
-                    row_has_ink = true;
-                }
-                cur_row[ox >> 2] = out_byte;
-                out_byte = 0;
+        if (qerr != 0) {
+            if (!cur_err_dirty) {
+                memset(err_cur, 0, err_bytes);
+                cur_err_dirty = true;
             }
+            if (!nxt_has_err) {
+                memset(err_nxt, 0, err_bytes);
+                nxt_has_err = true;
+            }
+            err_cur[ox + 2] += (int16_t)((qerr * 7) / 16);
+            err_nxt[ox + 0] += (int16_t)((qerr * 3) / 16);
+            err_nxt[ox + 1] += (int16_t)((qerr * 5) / 16);
+            err_nxt[ox + 2] += (int16_t)(qerr / 16);
         }
-    }
-
-    if (out_byte) {
-        if (!row_has_ink) {
-            if (j->cur_row_dirty)
-                memset(cur_row, 0, (size_t)j->row_bytes);
-            row_has_ink = true;
+        if (bits2) {
+            if (!row_has_ink) {
+                if (j->cur_row_dirty)
+                    memset(cur_row, 0, (size_t)j->row_bytes);
+                row_has_ink = true;
+            }
+            cur_row[ox >> 2] |= (uint8_t)(bits2 << (6 - ((ox & 3) << 1)));
         }
-        cur_row[(limit - 1) >> 2] = out_byte;
     }
 
     if (nxt_has_err) {
-        int16_t *old_cur = j->err_cur;
         j->err_cur = err_nxt;
-        j->err_nxt = old_cur;
+        j->err_nxt = err_cur;
         j->err_cur_dirty = true;
     } else {
         j->err_cur_dirty = false;
@@ -513,7 +444,7 @@ int hp_xqx_page_line(xqx_job_t *j, int y, const uint8_t *px)
                                          : xqx_dither_row(j, px, limit, 3);
         j->lines++;
         if (jbig1_enc_row(&j->jbig, row_has_ink ? j->cur_row : NULL) != 0) {
-            j->failed = true; // v39: keep j->failed synced with JBIG1 errors
+            j->failed = true;
             return -1;
         }
         return 0;
@@ -534,12 +465,12 @@ int hp_xqx_page_end(xqx_job_t *j)
         return -1;
     while (j->lines < j->height) {
         j->lines++;
-        if (jbig1_enc_row(&j->jbig, NULL)) {
-            j->failed = true; // v39: keep j->failed synced
+        if (jbig1_enc_row(&j->jbig, NULL) != 0) {
+            j->failed = true;
             return -1;
         }
     }
-    if (jbig1_enc_finish(&j->jbig, false) || xqx_hdr(j, XQX_END_PAGE, 0)) {
+    if (jbig1_enc_finish(&j->jbig, false) != 0 || xqx_hdr(j, XQX_END_PAGE, 0) != 0) {
         j->failed = true;
         return -1;
     }
