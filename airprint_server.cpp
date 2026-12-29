@@ -11,6 +11,12 @@
 //   image/urf (Apple URF "UNIRAST\0"), image/pwg-raster ("RaS2"),
 //   application/octet-stream (auto-detected).
 //
+// v42 更新：
+//  - airprint_server_stop() 立即結案尚未接收文件的 Create-Job 待命工作；airprint_server_start()
+//    僅於首次啟動設定 s_start_time / s_start_us，避免停服重啟造成 printer-up-time 倒退與 IPP_BUSY 卡死。
+//  - web_port == 0（關閉 Port 80）時省略 printer-supply-info-uri，避免回報無效的 Port 631 /status 網址。
+//  - Get-Jobs 補上 RFC 8011 limit <= 0 驗證，明確回傳 IPP_BAD_REQUEST。
+//
 // v41 更新：
 //  - ap_handle_ipp() 改用 AP_MALLOC_BULK 配置 ipp_request_t（放 PSRAM，與 ipp.h 註解對齊並省 ~5-10 KB 內部 DRAM）。
 //  - 支援 bridge.web_port == 0（關閉 Port 80 狀態頁）：printer-icons 自動改指 Port 631 /icon.png，
@@ -1067,7 +1073,7 @@ static void ap_add_printer_attrs(ipp_out_t* o, const ApConn* c, const ApFilter* 
         ipp_out_raw(o, IPP_TAG_NOVALUE, "printer-supply", NULL, 0);
     if (W("printer-supply-description"))
         ipp_out_raw(o, IPP_TAG_NOVALUE, "printer-supply-description", NULL, 0);
-    if (W("printer-supply-info-uri")) {
+    if (W("printer-supply-info-uri") && s_bridge.web_port != 0) {
         ap_web_uri(uri, sizeof(uri), "/status");
         ipp_out_str(o, IPP_TAG_URI, "printer-supply-info-uri", uri);
     }
@@ -2055,6 +2061,11 @@ static void ap_handle_ipp(int slot, bool allow_print)
                 status = IPP_BAD_REQUEST;
                 break;
             }
+            // RFC 8011：若明確指定 limit，必須為 integer(1:MAX)
+            if (limit_attr && limit <= 0) {
+                status = IPP_BAD_REQUEST;
+                break;
+            }
             if (which[0] && strcmp(which, "completed") != 0 && strcmp(which, "not-completed") != 0 && strcmp(which, "all") != 0) {
                 ipp_out_str(&unsup, IPP_TAG_KEYWORD, "which-jobs", which);
                 status = IPP_ATTRIBUTES_NOT_SUPPORTED;
@@ -2317,8 +2328,12 @@ bool airprint_server_start(const AirPrintBridge* bridge)
 
     s_listen_fd = fd;
     s_running = true;
-    s_start_time = time(NULL);
-    s_start_us = ap_now_us();
+    // 僅於首次啟動時記錄基準時間，避免停服重啟（如 OTA 失敗恢復）造成 printer-up-time 倒退，
+    // 進而使既有工作 time-at-* 錯亂或 ap_expire_pending() 逾時失效。
+    if (s_start_us == 0) {
+        s_start_time = time(NULL);
+        s_start_us = ap_now_us();
+    }
 
     ap_logf("[IPP] AirPrint / IPP 伺服器已啟動，Port %u（/ipp/print）。\n",
             (unsigned)(s_bridge.ipp_port ? s_bridge.ipp_port : 631));
@@ -2330,6 +2345,11 @@ void airprint_server_stop(void)
     s_running = false;
     if (s_active_job) {
         s_active_job->cancel = true;
+        // 尚未進入文件接收的 Create-Job 待命工作立即結案並釋放 s_active_job，
+        // 避免停服後重啟 AirPrint 時殘留待命工作持續回傳 IPP_BUSY。
+        if (s_active_job->state == AP_JOB_PENDING && !s_active_job->opening) {
+            ap_job_finish(s_active_job, AP_JOB_CANCELED);
+        }
     }
     if (s_bridge_valid && s_bridge.request_cancel) {
         s_bridge.request_cancel();

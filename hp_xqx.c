@@ -24,6 +24,9 @@
 // with FastRes 1200 (VIDEO_BPP=2, 1200x600) Floyd-Steinberg dithering,
 // foo2xqx-aligned printable margin clipping, and Big-Endian XQX (",XQX") wire framing.
 //
+// v42 更新：
+//  - 比照 jbig1_enc.c 與 raster.c 啟用 GCC -O2 最佳化，加速 FastRes 1200 半色調誤差擴散熱迴圈。
+//
 // v40 更新：
 //  - xqx_dither_row() 移除易因白像素 continue 漏 flush 的位元組累積器，改直接寫入內部 DRAM cur_row。
 //  - hp_xqx_paper_for() 尺寸計算升級 int64_t 防溢位。
@@ -34,6 +37,10 @@
 
 #include <stdlib.h>
 #include <string.h>
+
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC optimize("O2")
+#endif
 
 #define STRIPE_L0 128
 #define UEL "\033%-12345X"

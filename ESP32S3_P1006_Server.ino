@@ -1,5 +1,22 @@
 // =====================================================
-// ESP32-S3 → HP LaserJet P1006 USB 網路列印伺服器（最終定版 v41，Arduino-ESP32 Core 4.0.0）
+// ESP32-S3 → HP LaserJet P1006 USB 網路列印伺服器（最終定版 v42，Arduino-ESP32 Core 4.0.0）
+//
+// v42 相對 v41 的更新：
+//  1. 修正 AirPrint 停服重啟狀態與協定邊界：
+//     - airprint_server.cpp：停服時立即結案尚未接收文件的 Create-Job 待命工作，且僅於首次啟動
+//       設定基準時間，避免 Web OTA 失敗重啟 AirPrint 後 printer-up-time 倒退並持續回傳 IPP_BUSY。
+//     - web_port == 0（關閉 Port 80）時省略 printer-supply-info-uri，避免回報無效 Port 631 /status。
+//     - Get-Jobs 補上 RFC 8011 limit <= 0 驗證（回傳 IPP_BAD_REQUEST）。
+//  2. 效能與輪詢節流優化：
+//     - hp_xqx.c：比照 jbig1_enc.c 與 raster.c 啟用 GCC -O2 最佳化。
+//     - jbig1_enc.c：prev_row 配置退路改用 AP_MALLOC_BULK()，並補充 prev_all_zero 註解。
+//     - pump_until() 與 handle_print_job_direct() 閒置等待輪詢補上 STATUS_JOB_POLL_INTERVAL_MS 節流，
+//       避免每 1 ms～10 ms 高頻輪詢 Port 80 與 Port 631。
+//  3. 控制流程與細節補強：
+//     - loop() 將 ota_reboot_requested / manual_reboot_requested 提前至最前段統一處理並消除重複區塊，
+//       避免重啟前誤跑 USB 新裝置列舉與韌體上傳。
+//     - send_http_logs() 補齊環形緩衝尾端無換行時的半行略過邏輯，避免 /logs 首行斷裂。
+//     - manual_soft_reset_requested 加上 #if ENABLE_PRINTER_SOFT_RESET 保護，消除關閉該功能時的未使用警告。
 //
 // v41 相對 v40 的更新：
 //  1. 記憶體、USB 與 IPP 協定補強：
@@ -570,7 +587,9 @@ static const char* stat_last_job_result = "NONE";
 #if ENABLE_STATUS_SERVER
 WiFiServer statusServer(STATUS_HTTP_PORT);
 bool status_server_running = false;
+#if ENABLE_PRINTER_SOFT_RESET
 static bool manual_soft_reset_requested = false;
+#endif
 static bool manual_reboot_requested = false;
 static bool ota_reboot_requested = false;
 static char status_body[1792];
@@ -1701,7 +1720,7 @@ static int format_status_body(const char** out_sys_state) {
     int body_len = snprintf(
         status_body,
         sizeof(status_body),
-        "ESP32-S3 HP LaserJet P1006 Print Server (v41)\n"
+        "ESP32-S3 HP LaserJet P1006 Print Server (v42)\n"
         "---------------------------------------------\n"
         "state            : %s\n"
         "uptime           : %lud %02luh %02lum %02lus (%llu s)\n"
@@ -1841,13 +1860,28 @@ static void send_http_logs(WiFiClient& client, bool as_download) {
                 break;
             }
         }
-        if (found_nl && tail_start < web_log_cap) {
-            seg1 = web_log_buf + tail_start;
-            seg1_len = web_log_cap - tail_start;
-        }
-        if (web_log_head > 0) {
-            seg2 = web_log_buf;
-            seg2_len = web_log_head;
+        if (found_nl) {
+            if (tail_start < web_log_cap) {
+                seg1 = web_log_buf + tail_start;
+                seg1_len = web_log_cap - tail_start;
+            }
+            if (web_log_head > 0) {
+                seg2 = web_log_buf;
+                seg2_len = web_log_head;
+            }
+        } else if (web_log_head > 0) {
+            // 尾端折返處未見換行：改從開頭略過跨界殘缺的半行再輸出，避免 /logs 首行斷裂
+            size_t head_start = 0;
+            for (size_t i = 0; i < web_log_head; i++) {
+                if (web_log_buf[i] == '\n') {
+                    head_start = i + 1;
+                    break;
+                }
+            }
+            if (head_start < web_log_head) {
+                seg2 = web_log_buf + head_start;
+                seg2_len = web_log_head - head_start;
+            }
         }
     }
 
@@ -2310,7 +2344,7 @@ details summary{cursor:pointer;font-size:14px;font-weight:600;color:#111827;user
 <body>
 <div class="card">
 <div class="hdr">
-<h1>HP LaserJet P1006 列印伺服器 (v41)</h1>
+<h1>HP LaserJet P1006 列印伺服器 (v42)</h1>
 <span id="badge" class=")HTML";
 
     static const char HTML_PART2[] = R"HTML(">)HTML";
@@ -3521,7 +3555,7 @@ static void enter_fault_state(const char* why) {
     printer_ready = false;
     fw_state = FW_STATE_IDLE;
     fw_retry_pending = false;
-#if ENABLE_STATUS_SERVER
+#if ENABLE_STATUS_SERVER && ENABLE_PRINTER_SOFT_RESET
     manual_soft_reset_requested = false;
 #endif
 
@@ -3602,6 +3636,9 @@ bool pump_until(
 ) {
 
     unsigned long startTime = millis();
+#if ENABLE_STATUS_SERVER
+    unsigned long last_status_poll_ms = startTime;
+#endif
 
     while (!flag) {
 
@@ -3628,7 +3665,11 @@ bool pump_until(
 #if ENABLE_STATUS_SERVER || ENABLE_AIRPRINT
         if (allow_status && (millis() - startTime >= STATUS_PUMP_DELAY_MS)) {
 #if ENABLE_STATUS_SERVER
-            handle_status_server();
+            // 節流 Port 80 輪詢，避免 USB 長等待期間每 10 ms 重複 accept()
+            if (millis() - last_status_poll_ms >= STATUS_JOB_POLL_INTERVAL_MS) {
+                last_status_poll_ms = millis();
+                handle_status_server();
+            }
 #endif
 #if ENABLE_AIRPRINT
             if (!ap_in_pump && (millis() - ap_last_ctrl_poll_ms) >= 30UL) {
@@ -4374,7 +4415,7 @@ void cleanup_device() {
     fw_state = FW_STATE_IDLE;
     fw_probe_tries = 0;
     fw_verify_tries = 0;
-#if ENABLE_STATUS_SERVER
+#if ENABLE_STATUS_SERVER && ENABLE_PRINTER_SOFT_RESET
     manual_soft_reset_requested = false;
 #endif
 
@@ -5868,8 +5909,11 @@ void handle_print_job_direct(WiFiClient& client) {
             }
 
 #if ENABLE_STATUS_SERVER || ENABLE_AIRPRINT
-            // 等待電腦端 TCP 資料超過 500ms 時仍可回應 /status、POST /cancel 與 AirPrint 控制通道
-            if (millis() - lastDataTime >= STATUS_PUMP_DELAY_MS) {
+            // 等待電腦端 TCP 資料超過 500ms 時仍可回應 /status、POST /cancel 與 AirPrint 控制通道（依間隔節流）
+            if (
+                millis() - lastDataTime >= STATUS_PUMP_DELAY_MS &&
+                millis() - last_status_poll_ms >= STATUS_JOB_POLL_INTERVAL_MS
+            ) {
                 last_status_poll_ms = millis();
 #if ENABLE_STATUS_SERVER
                 handle_status_server();
@@ -6288,6 +6332,42 @@ void loop() {
 
     feed_watchdog();
 
+#if ENABLE_STATUS_SERVER
+    // -------------------------------------------------
+    // 0. 優先處理 OTA／手動重啟旗標，避免重啟前誤跑 USB 新裝置列舉與韌體上傳
+    //    （同時涵蓋 system_fault 與正常待機兩種狀態）
+    // -------------------------------------------------
+    if (ota_reboot_requested && !job_active) {
+        ota_reboot_requested = false;
+        stop_print_server();
+#if ENABLE_AIRPRINT
+        if (airprint_server_is_running()) {
+            airprint_server_stop();
+        }
+#endif
+        rtc_selfheal_count = 0;
+        set_rtc_restart_reason("OTA 韌體更新完成");
+        srv_log_println("[OTA] 執行更新後重新啟動...");
+        delay(300);
+        ESP.restart();
+    }
+
+    if (manual_reboot_requested && !job_active) {
+        manual_reboot_requested = false;
+        stop_print_server();
+#if ENABLE_AIRPRINT
+        if (airprint_server_is_running()) {
+            airprint_server_stop();
+        }
+#endif
+        rtc_selfheal_count = 0;
+        set_rtc_restart_reason("手動網頁重啟 (POST /reboot)");
+        srv_log_println("[SYSTEM] 執行手動網頁重啟...");
+        delay(300);
+        ESP.restart();
+    }
+#endif
+
     // -------------------------------------------------
     // 1. USB 事件處理（5 ms 逾時以降低閒置 HTTP / IPP / 9100 回應延遲）
     // -------------------------------------------------
@@ -6316,26 +6396,6 @@ void loop() {
         }
 #endif
         handle_status_server();
-
-        if (ota_reboot_requested) {
-            ota_reboot_requested = false;
-            stop_print_server();
-            rtc_selfheal_count = 0;
-            set_rtc_restart_reason("OTA 韌體更新完成");
-            srv_log_println("[OTA] 執行更新後重新啟動...");
-            delay(300);
-            ESP.restart();
-        }
-
-        if (manual_reboot_requested) {
-            manual_reboot_requested = false;
-            stop_print_server();
-            rtc_selfheal_count = 0;
-            set_rtc_restart_reason("手動網頁重啟 (POST /reboot)");
-            srv_log_println("[SYSTEM] 執行手動網頁重啟...");
-            delay(300);
-            ESP.restart();
-        }
 #endif
 
         static unsigned long lastFaultLog = 0;
@@ -6600,37 +6660,10 @@ void loop() {
     }
 #endif
 
-#if ENABLE_STATUS_SERVER
+#if ENABLE_STATUS_SERVER && ENABLE_PRINTER_SOFT_RESET
     // -------------------------------------------------
-    // 4b. 處理網頁手動控制指令（於回應 HTTP 後執行）
+    // 4b. 處理網頁手動軟重置指令（於回應 HTTP 後執行；重啟旗標已提前至 loop() 最前段）
     // -------------------------------------------------
-    if (ota_reboot_requested && !job_active) {
-        ota_reboot_requested = false;
-        stop_print_server();
-#if ENABLE_AIRPRINT
-        airprint_server_stop();
-#endif
-        rtc_selfheal_count = 0;
-        set_rtc_restart_reason("OTA 韌體更新完成");
-        srv_log_println("[OTA] 執行更新後重新啟動...");
-        delay(300);
-        ESP.restart();
-    }
-
-    if (manual_reboot_requested && !job_active) {
-        manual_reboot_requested = false;
-        stop_print_server();
-#if ENABLE_AIRPRINT
-        airprint_server_stop();
-#endif
-        rtc_selfheal_count = 0;
-        set_rtc_restart_reason("手動網頁重啟 (POST /reboot)");
-        srv_log_println("[SYSTEM] 執行手動網頁重啟...");
-        delay(300);
-        ESP.restart();
-    }
-
-#if ENABLE_PRINTER_SOFT_RESET
     if (
         manual_soft_reset_requested &&
         printer_ready &&
@@ -6642,7 +6675,6 @@ void loop() {
         srv_log_println("[USB] 執行手動印表機軟重置（POST /soft-reset）...");
         perform_printer_soft_reset();
     }
-#endif
 #endif
 
     // -------------------------------------------------

@@ -22,6 +22,10 @@
 // Clean-room MIT streaming ITU-T T.82 (JBIG1) QM-coder encoder.
 // Produces D=0, P=1, MX=16, ORDER=0x03 (ILEAVE|SMID), OPTIONS=0x5c (LRLTWO|TPDON|TPBON|DPON, matches foo2xqx) with SDNORM.
 //
+// v42 更新：
+//  - prev_row 配置退路改用 AP_MALLOC_BULK()，與 hp_xqx.c / raster.c 一致（優先 PSRAM 再退預設）。
+//  - 補充 prev_all_zero 保守旗標語意註解。
+//
 // v40 更新：
 //  - 利用 prev_all_zero 旗標將全白列（row_bits == NULL）LTP 判斷由 O(row_bytes) 降為 O(1)。
 #include "jbig1_enc.h"
@@ -304,7 +308,7 @@ int jbig1_enc_init(jbig1_enc_t *e, int width, int height, uint32_t l0, jbig1_emi
     e->emit_ctx = ctx;
     e->prev_row = (uint8_t *)AP_MALLOC_FAST((size_t)e->row_bytes);
     if (!e->prev_row)
-        e->prev_row = (uint8_t *)malloc((size_t)e->row_bytes);
+        e->prev_row = (uint8_t *)AP_MALLOC_BULK((size_t)e->row_bytes);
     if (!e->prev_row)
         return -1;
     memset(e->prev_row, 0, (size_t)e->row_bytes);
@@ -449,6 +453,8 @@ int jbig1_enc_row(jbig1_enc_t *e, const uint8_t *row_bits)
             if (row_bits) {
                 memcpy(e->prev_row, row_bits, (size_t)bytes);
                 e->prev_row[bytes - 1] &= tail_mask;
+                // 保守標記：僅 row_bits == NULL 時確定全白並設 true，非 NULL 一律設 false，
+                // 以避免額外掃描整列且保證解碼端與編碼端 context 完全一致。
                 e->prev_all_zero = false;
             } else {
                 memset(e->prev_row, 0, (size_t)bytes);
