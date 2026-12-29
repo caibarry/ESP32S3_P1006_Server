@@ -18,8 +18,12 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
+//
 // Clean-room MIT streaming ITU-T T.82 (JBIG1) QM-coder encoder.
 // Shared by HP ZjStream (hp_zjstream.c) and HP XQX (hp_xqx.c).
+//
+// v40 更新：
+//  - 新增 prev_all_zero 旗標，全白列（row_bits == NULL）之 LTP 判定由 O(row_bytes) 優化為 O(1)。
 #pragma once
 
 #include <stdbool.h>
@@ -37,7 +41,7 @@ typedef int (*jbig1_emit_fn)(void *ctx, const uint8_t *data, size_t len);
 typedef struct {
     int width, height, row_bytes, lines;
     uint32_t l0;
-    bool failed, finished, ltp_old;
+    bool failed, finished, ltp_old, prev_all_zero;
     bool no_tp; // set after init: no typical prediction (OPTIONS 0x40), ORDER 0
     uint32_t qm_c, qm_a, qm_sc;
     int qm_ct, qm_buf;

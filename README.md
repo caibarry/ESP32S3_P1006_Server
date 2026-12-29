@@ -1,4 +1,4 @@
-# ESP32-S3 HP LaserJet P1006 網路列印伺服器（v38）
+# ESP32-S3 HP LaserJet P1006 網路列印伺服器（v41）
 
 將 **HP LaserJet P1006** USB 雷射印表機轉為具備 **PC 端 Port 9100 RAW** 與 **手機端 AirPrint / IPP Everywhere（Port 631）** 雙通道的無線網路列印伺服器。
 
@@ -24,10 +24,11 @@
 - **雙通道列印架構（互斥保護）**：
   - **Port 9100 RAW**：維持電腦端原生驅動高速列印，搭配 **6 MB PSRAM Spooler** 環形緩衝。
   - **Port 631 AirPrint / IPP Everywhere**：支援 iPhone / iPad 免安裝驅動直接列印（Apple URF `image/urf` / PWG Raster `image/pwg-raster`）。
-- **HP P1006 專屬轉碼管線（v38 調校與優化）**：
+- **HP P1006 專屬轉碼管線與穩定性強化（v39～v41）**：
   - 支援 **FastRes 1200（`1200×600`，`VIDEO_BPP=2`）** 3 階邊緣感知誤差擴散，對齊 `foo2xqx` 標準可列印邊界裁切（A4 `4784×6848` / Letter `4924×6432`）。
-  - JBIG1 編碼緩衝區使用 PSRAM **`65536` bytes** 分塊，對齊 `foo2xqx` BIH 標頭（`MX=16`、`OPTIONS=0x5c`）。
+  - JBIG1 編碼緩衝區使用 PSRAM **`65536` bytes** 分塊，對齊 `foo2xqx` BIH 標頭（`MX=16`、`OPTIONS=0x5c`），並以 `prev_all_zero` 達成全白列 O(1) LTP 判斷。
   - PJL `DENSITY=4`，極黑（`<=64`）與極白（`>=244`）略過誤差擴散以減少雜點、強化細字濃度。
+  - v40～v41 重入防護與底層強化：`ipp_request_t` 移入 PSRAM、EP0 IN 控制傳輸緩衝對齊 64 B MPS、`Send-Document` 離線檢查、共用 USB Bulk OUT DMA 收發與防禦性端點恢復、以及關閉 Port 80 時的完整條件編譯解耦。
 - **冷啟動韌體自動上傳**：偵測無 `FWVER` 時自動透過 USB 傳送 `sihpP1006.dl`（`p1006_fw.h`）並驗證。
 - **網頁狀態與管理介面**（`http://p1006.local/` 或裝置 IP）：
   - 即時狀態、進度條、缺紙／錯誤硬體狀態偵測（USB `GET_PORT_STATUS`）。

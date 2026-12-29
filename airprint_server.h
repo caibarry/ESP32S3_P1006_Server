@@ -17,7 +17,7 @@ struct AirPrintBridge {
     const char* uuid;               // UUID without "urn:uuid:"
     const char* device_id;          // IEEE 1284 Device ID string
     uint16_t ipp_port;              // 631
-    uint16_t web_port;              // 80
+    uint16_t web_port;              // 80 (0 = status web server disabled)
 
     // Policy & live status hooks
     bool (*is_client_ip_allowed)(IPAddress ip);
