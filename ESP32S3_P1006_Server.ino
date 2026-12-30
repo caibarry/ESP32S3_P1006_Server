@@ -1,5 +1,23 @@
 // =====================================================
-// ESP32-S3 → HP LaserJet P1006 USB 網路列印伺服器（最終定版 v42，Arduino-ESP32 Core 4.0.0）
+// ESP32-S3 → HP LaserJet P1006 USB 網路列印伺服器（最終定版 v43，Arduino-ESP32 Core 4.0.0）
+//
+// v43 相對 v42 的更新：
+//  1. 修正 AirPrint C++ 未定義行為與 IPP 協定邊界（airprint_server.cpp）：
+//     - ApJob / ApConn 改以純 POD uint8_t peer_ip[4] 儲存來源 IP，徹底消除對含 Printable vptr 之
+//       IPAddress 執行 memset / 裸 malloc 的未定義行為與 -Wclass-memaccess 警告。
+//     - Send-Document 補上 compression 檢查與不支援格式之 unsupported-attributes-group 回顯，並於早期
+//       錯誤分支設定 skip_drain / 關閉 keep-alive，避免送出 100 Continue 後白耗時間排空無用文件。
+//     - NTP 對時完成後自動補算 s_start_time，避免 printer-*-change-date-time 永久停留在 1970-01-01。
+//  2. 修正 mDNS 故障模式廣播與 Bonjour 規格細節：
+//     - system_fault 狀態下呼叫 start_mdns() 僅保留 _http._tcp（/status 診斷頁），不再廣播已停用的
+//       _pdl-datastream._tcp 與 _ipp._tcp，避免區網裝置誤連被拒。
+//     - Bonjour TXT 的 PaperMax 由 <legal-A4 修正為 legal-A4（符合支援 A4/Letter 之規格定義）。
+//  3. 記憶體與操作體驗補強：
+//     - 新增 WEB_LOGS_ACTIVE（ENABLE_STATUS_SERVER && ENABLE_WEB_LOGS），關閉 Port 80 時自動停用
+//       32 KB PSRAM / 4 KB DRAM 環形日誌緩衝與時間戳格式化開銷。
+//     - 直接串流模式（無 PSRAM 或停用 Spooler）於 pump_until() 長等待停頓期間補上 GET_PORT_STATUS
+//       硬體狀態查詢，與 PSRAM Spooler 模式行為一致。
+//     - Web OTA（POST /ota）支援 Expect: 100-continue（通過基本檢查後立即回覆），提升 curl 上傳速度。
 //
 // v42 相對 v41 的更新：
 //  1. 修正 AirPrint 停服重啟狀態與協定邊界：
@@ -286,8 +304,9 @@ static_assert(USB_DEVID_MAX_LEN % 64 == 0, "USB_DEVID_MAX_LEN must be a multiple
 #define OTA_MIN_BYTES                   (64UL * 1024UL)
 #define OTA_MAX_BYTES                   (3UL * 1024UL * 1024UL)
 
-// PSRAM 網頁即時日誌環形緩衝（GET /logs）
+// PSRAM 網頁即時日誌環形緩衝（GET /logs；僅於 Port 80 狀態頁啟用時實際配置）
 #define ENABLE_WEB_LOGS                 1
+#define WEB_LOGS_ACTIVE                 (ENABLE_STATUS_SERVER && ENABLE_WEB_LOGS)
 #define WEB_LOG_PSRAM_BYTES             (32UL * 1024UL)
 #define WEB_LOG_FALLBACK_BYTES          (4UL * 1024UL)
 
@@ -522,7 +541,7 @@ static bool mdns_running = false;
 static bool ntp_started = false;
 #endif
 
-#if ENABLE_WEB_LOGS
+#if WEB_LOGS_ACTIVE
 static char* web_log_buf = NULL;
 static size_t web_log_cap = 0;
 static size_t web_log_head = 0;
@@ -601,6 +620,7 @@ static char cached_fwver[32] = "unknown";
 
 // 明確 static 前向宣告（避免跨檔案／PlatformIO 建置依賴 Arduino 自動原型）
 #if ENABLE_PORT_STATUS_POLL
+static bool query_printer_port_status();
 static void format_port_status_str(char* out, size_t out_size);
 #endif
 #if ENABLE_AIRPRINT
@@ -636,7 +656,7 @@ static void format_epoch_local(time_t t, char* out, size_t out_size) {
     }
 }
 
-#if ENABLE_WEB_LOGS
+#if WEB_LOGS_ACTIVE
 static void init_web_logs() {
 
     web_log_head = 0;
@@ -725,7 +745,7 @@ static void srv_log_println(const char* msg) {
         return;
     }
     Serial.println(msg);
-#if ENABLE_WEB_LOGS
+#if WEB_LOGS_ACTIVE
     web_log_record_line(msg, strlen(msg));
 #endif
 }
@@ -742,7 +762,7 @@ static void srv_log_printf(const char* fmt, ...) {
         return;
     }
     Serial.print(buf);
-#if ENABLE_WEB_LOGS
+#if WEB_LOGS_ACTIVE
     size_t len = ((size_t)n >= sizeof(buf)) ? (sizeof(buf) - 1) : (size_t)n;
     web_log_record_line(buf, len);
 #endif
@@ -1145,82 +1165,92 @@ static void start_mdns() {
 #if ENABLE_STATUS_SERVER
         MDNS.addService("http", "tcp", STATUS_HTTP_PORT);
 #endif
-        MDNS.addService("pdl-datastream", "tcp", TCP_PORT);
+        // 故障保護模式下僅廣播 HTTP 狀態頁供遠端診斷，不廣播已停用的列印服務
+        if (!system_fault) {
+            MDNS.addService("pdl-datastream", "tcp", TCP_PORT);
 
 #if ENABLE_AIRPRINT
-        init_airprint_uuid();
+            init_airprint_uuid();
 #if ENABLE_STATUS_SERVER
-        char adminurl[96];
+            char adminurl[96];
 #if STATUS_HTTP_PORT == 80
-        snprintf(adminurl, sizeof(adminurl), "http://%s.local/", MDNS_HOSTNAME);
+            snprintf(adminurl, sizeof(adminurl), "http://%s.local/", MDNS_HOSTNAME);
 #else
-        snprintf(adminurl, sizeof(adminurl), "http://%s.local:%d/", MDNS_HOSTNAME, STATUS_HTTP_PORT);
+            snprintf(adminurl, sizeof(adminurl), "http://%s.local:%d/", MDNS_HOSTNAME, STATUS_HTTP_PORT);
 #endif
 #endif
-        char product[64];
-        snprintf(product, sizeof(product), "(%s)", AIRPRINT_MAKE_MODEL);
+            char product[64];
+            snprintf(product, sizeof(product), "(%s)", AIRPRINT_MAKE_MODEL);
 
-        mdns_txt_item_t ipp_txt[] = {
-            {(char*)"txtvers",     (char*)"1"},
-            {(char*)"qtotal",      (char*)"1"},
-            {(char*)"rp",          (char*)"ipp/print"},
-            {(char*)"ty",          (char*)AIRPRINT_MAKE_MODEL},
-            {(char*)"product",     product},
-            {(char*)"note",        (char*)""},
+            mdns_txt_item_t ipp_txt[] = {
+                {(char*)"txtvers",     (char*)"1"},
+                {(char*)"qtotal",      (char*)"1"},
+                {(char*)"rp",          (char*)"ipp/print"},
+                {(char*)"ty",          (char*)AIRPRINT_MAKE_MODEL},
+                {(char*)"product",     product},
+                {(char*)"note",        (char*)""},
 #if ENABLE_STATUS_SERVER
-            {(char*)"adminurl",    adminurl},
+                {(char*)"adminurl",    adminurl},
 #endif
-            {(char*)"priority",    (char*)"50"},
-            {(char*)"pdl",         (char*)"application/octet-stream,image/urf,image/pwg-raster"},
-            {(char*)"URF",         (char*)"V1.4,CP1,W8,RS600,MT1,PQ3-4-5"},
-            {(char*)"UUID",        airprint_uuid},
-            {(char*)"Color",       (char*)"F"},
-            {(char*)"Duplex",      (char*)"F"},
-            {(char*)"Copies",      (char*)"F"},
-            {(char*)"kind",        (char*)"document"},
-            {(char*)"PaperMax",    (char*)"<legal-A4"},
-            {(char*)"usb_MFG",     (char*)"Hewlett-Packard"},
-            {(char*)"usb_MDL",     (char*)AIRPRINT_MAKE_MODEL},
-            {(char*)"air",         (char*)"none"},
-            {(char*)"Transparent", (char*)"T"},
-            {(char*)"Binary",      (char*)"T"},
-            {(char*)"TBCP",        (char*)"F"},
-            {(char*)"Scan",        (char*)"F"},
-            {(char*)"Fax",         (char*)"F"},
-        };
+                {(char*)"priority",    (char*)"50"},
+                {(char*)"pdl",         (char*)"application/octet-stream,image/urf,image/pwg-raster"},
+                {(char*)"URF",         (char*)"V1.4,CP1,W8,RS600,MT1,PQ3-4-5"},
+                {(char*)"UUID",        airprint_uuid},
+                {(char*)"Color",       (char*)"F"},
+                {(char*)"Duplex",      (char*)"F"},
+                {(char*)"Copies",      (char*)"F"},
+                {(char*)"kind",        (char*)"document"},
+                {(char*)"PaperMax",    (char*)"legal-A4"},
+                {(char*)"usb_MFG",     (char*)"Hewlett-Packard"},
+                {(char*)"usb_MDL",     (char*)AIRPRINT_MAKE_MODEL},
+                {(char*)"air",         (char*)"none"},
+                {(char*)"Transparent", (char*)"T"},
+                {(char*)"Binary",      (char*)"T"},
+                {(char*)"TBCP",        (char*)"F"},
+                {(char*)"Scan",        (char*)"F"},
+                {(char*)"Fax",         (char*)"F"},
+            };
 
-        esp_err_t ipp_err = mdns_service_add(
-            AIRPRINT_PRINTER_NAME,
-            "_ipp",
-            "_tcp",
-            AIRPRINT_IPP_PORT,
-            ipp_txt,
-            sizeof(ipp_txt) / sizeof(ipp_txt[0])
-        );
-        if (ipp_err == ESP_OK) {
-            mdns_service_subtype_add_for_host(AIRPRINT_PRINTER_NAME, "_ipp", "_tcp", NULL, "_universal");
-            mdns_service_subtype_add_for_host(AIRPRINT_PRINTER_NAME, "_ipp", "_tcp", NULL, "_print");
+            esp_err_t ipp_err = mdns_service_add(
+                AIRPRINT_PRINTER_NAME,
+                "_ipp",
+                "_tcp",
+                AIRPRINT_IPP_PORT,
+                ipp_txt,
+                sizeof(ipp_txt) / sizeof(ipp_txt[0])
+            );
+            if (ipp_err == ESP_OK) {
+                mdns_service_subtype_add_for_host(AIRPRINT_PRINTER_NAME, "_ipp", "_tcp", NULL, "_universal");
+                mdns_service_subtype_add_for_host(AIRPRINT_PRINTER_NAME, "_ipp", "_tcp", NULL, "_print");
+                srv_log_printf(
+                    "[mDNS] 已廣播 AirPrint：_ipp._tcp（_universal / _print，Port %d）\n",
+                    AIRPRINT_IPP_PORT
+                );
+            } else {
+                srv_log_printf("[mDNS] AirPrint _ipp._tcp 註冊失敗：%s\n", esp_err_to_name(ipp_err));
+            }
+
+            esp_netif_t* sta_netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+            if (sta_netif != NULL) {
+                mdns_netif_action(sta_netif, (mdns_event_actions_t)(MDNS_EVENT_ENABLE_IP4 | MDNS_EVENT_ANNOUNCE_IP4));
+            }
+#endif
+        }
+
+#if ENABLE_STATUS_SERVER
+        if (system_fault) {
             srv_log_printf(
-                "[mDNS] 已廣播 AirPrint：_ipp._tcp（_universal / _print，Port %d）\n",
-                AIRPRINT_IPP_PORT
+                "[mDNS] 故障診斷模式已啟動：http://%s.local/status（已略過列印服務廣播）\n",
+                MDNS_HOSTNAME
             );
         } else {
-            srv_log_printf("[mDNS] AirPrint _ipp._tcp 註冊失敗：%s\n", esp_err_to_name(ipp_err));
+            srv_log_printf(
+                "[mDNS] 已啟動：http://%s.local/status（Port %d：%s.local）\n",
+                MDNS_HOSTNAME,
+                TCP_PORT,
+                MDNS_HOSTNAME
+            );
         }
-
-        esp_netif_t* sta_netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
-        if (sta_netif != NULL) {
-            mdns_netif_action(sta_netif, (mdns_event_actions_t)(MDNS_EVENT_ENABLE_IP4 | MDNS_EVENT_ANNOUNCE_IP4));
-        }
-#endif
-
-#if ENABLE_STATUS_SERVER
-        srv_log_printf(
-            "[mDNS] 已啟動：http://%s.local/status（Port %d：%s.local）\n",
-            MDNS_HOSTNAME,
-            TCP_PORT,
-            MDNS_HOSTNAME
-        );
 #else
         srv_log_printf(
             "[mDNS] 已啟動：%s.local（Port %d）\n",
@@ -1699,7 +1729,7 @@ static int format_status_body(const char** out_sys_state) {
 #endif
 
     char log_desc[32];
-#if ENABLE_WEB_LOGS
+#if WEB_LOGS_ACTIVE
     if (web_log_buf != NULL && web_log_cap > 0) {
         snprintf(
             log_desc,
@@ -1720,7 +1750,7 @@ static int format_status_body(const char** out_sys_state) {
     int body_len = snprintf(
         status_body,
         sizeof(status_body),
-        "ESP32-S3 HP LaserJet P1006 Print Server (v42)\n"
+        "ESP32-S3 HP LaserJet P1006 Print Server (v43)\n"
         "---------------------------------------------\n"
         "state            : %s\n"
         "uptime           : %lud %02luh %02lum %02lus (%llu s)\n"
@@ -1832,7 +1862,7 @@ static int format_status_body(const char** out_sys_state) {
 // 送出 PSRAM 環形系統日誌（GET /logs 或 GET /logs?download=1，text/plain，零額外記憶體配置）
 static void send_http_logs(WiFiClient& client, bool as_download) {
 
-#if !ENABLE_WEB_LOGS
+#if !WEB_LOGS_ACTIVE
     (void)as_download;
     send_http_text(client, "404 Not Found", NULL, "Web logs disabled\n");
     return;
@@ -2054,7 +2084,7 @@ static void restore_print_services_after_ota(
 #endif
 }
 
-static void handle_ota_upload(WiFiClient& client, size_t content_length) {
+static void handle_ota_upload(WiFiClient& client, size_t content_length, bool expect_100_continue) {
 
     if (job_active || transfer_in_flight || ota_reboot_requested || manual_reboot_requested) {
         drain_client_limited(client, (content_length < 4096) ? content_length : 4096, 50);
@@ -2105,6 +2135,14 @@ static void handle_ota_upload(WiFiClient& client, size_t content_length) {
 #endif
         );
     };
+
+    if (expect_100_continue) {
+        static const char CONT_HDR[] = "HTTP/1.1 100 Continue\r\n\r\n";
+        if (!write_all_client(client, (const uint8_t*)CONT_HDR, sizeof(CONT_HDR) - 1, STATUS_HTTP_TIMEOUT_MS)) {
+            restore_services();
+            return;
+        }
+    }
 
     srv_log_printf("[OTA] 開始接收韌體更新（%u bytes）...\n", (unsigned)content_length);
 
@@ -2344,7 +2382,7 @@ details summary{cursor:pointer;font-size:14px;font-weight:600;color:#111827;user
 <body>
 <div class="card">
 <div class="hdr">
-<h1>HP LaserJet P1006 列印伺服器 (v42)</h1>
+<h1>HP LaserJet P1006 列印伺服器 (v43)</h1>
 <span id="badge" class=")HTML";
 
     static const char HTML_PART2[] = R"HTML(">)HTML";
@@ -2390,7 +2428,7 @@ details summary{cursor:pointer;font-size:14px;font-weight:600;color:#111827;user
     static const char HTML_PART6[] =
         R"HTML(</span>
 <span><a href="/status.txt">純文字狀態</a>)HTML"
-#if ENABLE_WEB_LOGS
+#if WEB_LOGS_ACTIVE
         R"HTML( · <a href="/logs" target="_blank">原始日誌</a>)HTML"
 #endif
         R"HTML(</span>
@@ -2407,7 +2445,7 @@ details summary{cursor:pointer;font-size:14px;font-weight:600;color:#111827;user
 </div>
 </div>
 )HTML"
-#if ENABLE_WEB_LOGS
+#if WEB_LOGS_ACTIVE
         R"HTML(
 <div class="card">
 <details id="logBox">
@@ -3154,6 +3192,7 @@ static bool handle_one_status_client() {
     bool content_length_valid = false;
     uint64_t parsed_content_length = 0;
     bool has_transfer_encoding = false;
+    bool expect_100_continue = false;
 
     if (is_action_path && is_post) {
         // 讀取 HTTP Headers 以檢查同源（Origin / Sec-Fetch-Site）、X-Cancel-Token 與 Content-Length；
@@ -3256,6 +3295,11 @@ static bool handle_one_status_client() {
                         }
                     } else if (starts_with_ci(hdr_line, "transfer-encoding:")) {
                         has_transfer_encoding = true;
+                    } else if (!hdr_truncated && starts_with_ci(hdr_line, "expect:")) {
+                        char* val = trim_http_ows(hdr_line + 7);
+                        if (equals_ci(val, "100-continue")) {
+                            expect_100_continue = true;
+                        }
                     }
 
                     hdr_len = 0;
@@ -3434,6 +3478,7 @@ static bool handle_one_status_client() {
             (void)content_length_valid;
             (void)parsed_content_length;
             (void)has_transfer_encoding;
+            (void)expect_100_continue;
             send_http_text(
                 client,
                 "501 Not Implemented",
@@ -3449,7 +3494,7 @@ static bool handle_one_status_client() {
                     "Valid Content-Length required\n"
                 );
             } else {
-                handle_ota_upload(client, (size_t)parsed_content_length);
+                handle_ota_upload(client, (size_t)parsed_content_length, expect_100_continue);
             }
 #endif
         }
@@ -3681,6 +3726,25 @@ bool pump_until(
                 return true;
             }
             if (abort_on_gone && dev_gone_pending) {
+                return false;
+            }
+        }
+#endif
+#if ENABLE_PORT_STATUS_POLL
+        // 直接串流模式下單筆 USB 傳輸等待超過 3 秒（疑似缺紙或卡紙）時，透過獨立 EP0 查詢硬體狀態
+        // （send_control_request 呼叫 pump_until 時 allow_status 為 false，確保不發生重入）
+        if (
+            allow_status &&
+            port_status_supported &&
+            (millis() - startTime >= PORT_STATUS_STALL_POLL_MS) &&
+            (millis() - last_port_status_poll_ms >= PORT_STATUS_POLL_INTERVAL_MS)
+        ) {
+            last_port_status_poll_ms = millis();
+            query_printer_port_status();
+            if (flag) {
+                return true;
+            }
+            if (system_fault || (abort_on_gone && dev_gone_pending)) {
                 return false;
             }
         }
@@ -6231,7 +6295,7 @@ void setup() {
     Serial.println("ESP32-S3 HP P1006 Print Server");
     Serial.println("==============================");
 
-#if ENABLE_WEB_LOGS
+#if WEB_LOGS_ACTIVE
     init_web_logs();
     if (web_log_buf != NULL) {
         srv_log_printf(

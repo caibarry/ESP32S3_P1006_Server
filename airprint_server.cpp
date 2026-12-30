@@ -11,6 +11,13 @@
 //   image/urf (Apple URF "UNIRAST\0"), image/pwg-raster ("RaS2"),
 //   application/octet-stream (auto-detected).
 //
+// v43 更新：
+//  - ApJob / ApConn 改以純 POD uint8_t peer_ip[4] 儲存 IP（僅跨 AirPrintBridge 時轉為 IPAddress），
+//    徹底消除對含虛函式表（Printable vptr）之 IPAddress 執行 memset / 裸 malloc 的 C++ 未定義行為。
+//  - Send-Document 補齊 compression 檢查與不支援格式之 unsupported-attributes-group 回顯，
+//    並於早期拒絕分支設定 skip_drain / 關閉 keep-alive，避免 100 Continue 後白耗時間排空無用文件。
+//  - NTP 對時完成後自動補算 s_start_time，避免 printer-*-change-date-time 永久停在 1970-01-01。
+//
 // v42 更新：
 //  - airprint_server_stop() 立即結案尚未接收文件的 Create-Job 待命工作；airprint_server_start()
 //    僅於首次啟動設定 s_start_time / s_start_us，避免停服重啟造成 printer-up-time 倒退與 IPP_BUSY 卡死。
@@ -102,12 +109,12 @@ struct ApJob {
     uint64_t bytes;
     int line;
     int height;
-    IPAddress peer_ip;
+    uint8_t peer_ip[4];
 };
 
 struct ApConn {
     int fd;
-    IPAddress peer_ip;
+    uint8_t peer_ip[4];
     uint8_t buf[AP_CONN_BUF_SIZE];
     size_t pos;
     size_t len;
@@ -181,6 +188,19 @@ static uint32_t ap_now_ms(void)
 static int32_t ap_uptime(void)
 {
     return (int32_t)((ap_now_us() - s_start_us) / 1000000LL) + 1;
+}
+
+static IPAddress ap_ip_from_u8(const uint8_t ip[4])
+{
+    return IPAddress(ip[0], ip[1], ip[2], ip[3]);
+}
+
+static void ap_u8_from_ip(uint8_t out[4], IPAddress ip)
+{
+    out[0] = ip[0];
+    out[1] = ip[1];
+    out[2] = ip[2];
+    out[3] = ip[3];
 }
 
 static void ap_logf(const char* fmt, ...)
@@ -871,6 +891,11 @@ static void ap_add_printer_attrs(ipp_out_t* o, const ApConn* c, const ApFilter* 
     uint8_t alerts = 0;
     int pstate = ap_printer_state(&ready, &busy, &alerts);
     time_t now = time(NULL);
+    if (s_start_time < 1700000000L && now >= 1700000000L) {
+        int32_t up = ap_uptime();
+        time_t back = (up > 1) ? (time_t)(up - 1) : 0;
+        s_start_time = (now > back) ? (now - back) : now;
+    }
     char uri[160];
 
 #define W(name) ap_want(f, name)
@@ -1190,7 +1215,7 @@ static void ap_expire_pending(void)
     }
 }
 
-static ApJob* ap_job_create(const ipp_request_t* req, IPAddress peer_ip)
+static ApJob* ap_job_create(const ipp_request_t* req, const uint8_t peer_ip[4])
 {
     ApJob* j = NULL;
     for (int i = 0; i < AP_MAX_JOBS; i++) {
@@ -1203,7 +1228,7 @@ static ApJob* ap_job_create(const ipp_request_t* req, IPAddress peer_ip)
     j->state = AP_JOB_PENDING;
     j->created = time(NULL);
     j->created_at = ap_uptime();
-    j->peer_ip = peer_ip;
+    memcpy(j->peer_ip, peer_ip, sizeof(j->peer_ip));
     snprintf(j->host, sizeof(j->host), "%u.%u.%u.%u", peer_ip[0], peer_ip[1], peer_ip[2], peer_ip[3]);
     ipp_attr_str(ipp_find(req, IPP_TAG_OPERATION, "job-name"), j->name, sizeof(j->name));
     ipp_attr_str(ipp_find(req, IPP_TAG_OPERATION, "requesting-user-name"), j->user, sizeof(j->user));
@@ -1710,7 +1735,7 @@ static int ap_run_document(int slot, ApJob* j, const char** message)
     ApConn* c = &s_conns[slot];
     uint32_t start_ms = ap_now_ms();
 
-    if (!s_bridge.usb_job_begin || !s_bridge.usb_job_begin(c->peer_ip)) {
+    if (!s_bridge.usb_job_begin || !s_bridge.usb_job_begin(ap_ip_from_u8(c->peer_ip))) {
         j->reason = "printer-stopped";
         ap_job_finish(j, AP_JOB_ABORTED);
         *message = "Printer is busy or unavailable";
@@ -1753,7 +1778,7 @@ static int ap_run_document(int slot, ApJob* j, const char** message)
     uint32_t duration_ms = ap_now_ms() - start_ms;
 
     if (s_bridge.usb_job_end) {
-        s_bridge.usb_job_end(ok && !canceled, canceled, j->peer_ip, duration_ms, j->impressions);
+        s_bridge.usb_job_end(ok && !canceled, canceled, ap_ip_from_u8(j->peer_ip), duration_ms, j->impressions);
     }
 
     s_active_slot = -1;
@@ -1944,19 +1969,37 @@ static void ap_handle_ipp(int slot, bool allow_print)
         case IPP_OP_SEND_DOCUMENT: {
             ApJob* j = ap_job_find(job_id);
             const ipp_attr_t* last_doc = ipp_find(req, IPP_TAG_OPERATION, "last-document");
+            char comp[16];
+            ipp_attr_str(ipp_find(req, IPP_TAG_OPERATION, "compression"), comp, sizeof(comp));
             if (!last_doc || last_doc->tag != IPP_TAG_BOOLEAN || last_doc->value_len != 1) {
                 status = IPP_BAD_REQUEST;
                 message = "Missing or invalid last-document";
+                skip_drain = true;
+                c->keep_alive = false;
             } else if (last_doc->value[0] == 0) {
                 status = IPP_MULTIPLE_DOCUMENT_JOBS_NOT_SUPPORTED;
                 message = "Multiple document jobs not supported";
+                skip_drain = true;
+                c->keep_alive = false;
             } else if (!j) {
                 status = IPP_NOT_FOUND;
+                skip_drain = true;
+                c->keep_alive = false;
             } else if (j->state != AP_JOB_PENDING || j->opening) {
                 status = IPP_NOT_POSSIBLE;
                 message = "Job does not accept documents";
+                skip_drain = true;
+                c->keep_alive = false;
             } else if (!ap_format_supported(fmt)) {
+                ipp_out_str(&unsup, IPP_TAG_MIMETYPE, "document-format", fmt);
                 status = IPP_DOCUMENT_FORMAT_NOT_SUPPORTED;
+                skip_drain = true;
+                c->keep_alive = false;
+            } else if (comp[0] != '\0' && strcmp(comp, "none") != 0) {
+                ipp_out_str(&unsup, IPP_TAG_KEYWORD, "compression", comp);
+                status = IPP_COMPRESSION_NOT_SUPPORTED;
+                skip_drain = true;
+                c->keep_alive = false;
             } else {
                 bool ready = false;
                 ap_printer_state(&ready, NULL, NULL);
@@ -2226,7 +2269,7 @@ static void ap_accept_new(void)
 
         ApConn* c = &s_conns[free_slot];
         c->fd = fd;
-        c->peer_ip = peer_ip;
+        ap_u8_from_ip(c->peer_ip, peer_ip);
         c->pos = 0;
         c->len = 0;
         c->last_active_ms = now;
@@ -2299,6 +2342,7 @@ bool airprint_server_start(const AirPrintBridge* bridge)
             ap_logf("[IPP] 連線池記憶體配置失敗。\n");
             return false;
         }
+        memset(s_conns, 0, sizeof(ApConn) * AP_MAX_CONNS);
         for (int i = 0; i < AP_MAX_CONNS; i++) {
             s_conns[i].fd = -1;
             ap_reset_req(&s_conns[i]);
