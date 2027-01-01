@@ -27,6 +27,7 @@ struct AirPrintBridge {
     bool (*is_cancel_requested)(void);
     void (*request_cancel)(void);
     uint8_t (*get_hw_alert_flags)(void);  // bit0 = paper_empty, bit1 = error
+    void (*get_toner_settings)(uint8_t* out_density, bool* out_economode);  // optional; default D=3, ECO=false
 
     // Cooperative runtime & logging hooks
     void (*pump_system)(bool poll_http);

@@ -26,6 +26,9 @@
 //     n > 128 : 257 - n literal pixels follow
 //
 // Revision History:
+//   v44:
+//     - Add raster_page_t::quality parsed from Apple URF ph[3] (3/4/5) as fallback
+//       when IPP print-quality is omitted by the client (0 for PWG RaS2).
 //   v39:
 //     - Opt: Enable GCC -O2 optimization for RLE decode loop.
 //     - Opt: Free old line_buf before growing it to avoid peak (old + new) allocation;
@@ -255,6 +258,7 @@ int raster_decode(raster_read_fn read, void *ctx, const raster_cb_t *cb, void *u
                     .height = (int)be32(ph + 16),
                     .dpi = (int)be32(ph + 20),
                     .bytes_pp = ph[0] / 8,
+                    .quality = (ph[3] == 3 || ph[3] == 4 || ph[3] == 5) ? (int)ph[3] : 0,
                 };
                 bool urf_fmt_ok = (ph[0] == 8 && (ph[1] == 0 || ph[1] == 4)) ||
                                   (ph[0] == 24 && (ph[1] == 1 || ph[1] == 3 || ph[1] == 5));
@@ -295,6 +299,7 @@ int raster_decode(raster_read_fn read, void *ctx, const raster_cb_t *cb, void *u
                 .height = (int)be32(ph + 376),
                 .dpi = (int)xres,
                 .bytes_pp = (int)bits_pp / 8,
+                .quality = 0,
             };
             // v39: verify cupsBitsPerColor == 8 and cupsColorOrder == 0 (chunky)
             // supported: sgray_8 (colour space 18, 8 bpp), srgb_8 (19, 24 bpp)

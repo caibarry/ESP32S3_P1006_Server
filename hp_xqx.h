@@ -43,6 +43,7 @@ typedef struct {
 
 int hp_xqx_paper_for(int width_px, int height_px, int dpi);
 xqx_job_t *hp_xqx_job_begin(const xqx_io_t *io, int dpi, int paper);
+xqx_job_t *hp_xqx_job_begin_opts(const xqx_io_t *io, int dpi, int paper, int density, bool economode);
 int hp_xqx_page_begin(xqx_job_t *j, int src_w, int src_h, int bpp);
 int hp_xqx_page_line(xqx_job_t *j, int y, const uint8_t *px);
 int hp_xqx_page_end(xqx_job_t *j);

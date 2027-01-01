@@ -11,6 +11,13 @@
 //   image/urf (Apple URF "UNIRAST\0"), image/pwg-raster ("RaS2"),
 //   application/octet-stream (auto-detected).
 //
+// v44 更新：
+//  - 新增 AirPrintBridge::get_toner_settings 選用回呼並於 ApJob 讀取 IPP print-quality
+//    （若客戶端未帶則退回 Apple URF ph[3] 品質欄位），自動對應碳粉設定：
+//    Draft(3)→D2+ECO=ON、Normal(4)→依網頁/NVS 設定、High(5)→D5+ECO=OFF。
+//  - Print-Job 早期拒絕分支（不支援屬性/格式/離線）比照 Send-Document 一律設 skip_drain
+//    並關閉 keep-alive，避免送出 100 Continue 後白耗時間排空最多 64 KB。
+//
 // v43 更新：
 //  - ApJob / ApConn 改以純 POD uint8_t peer_ip[4] 儲存 IP（僅跨 AirPrintBridge 時轉為 IPAddress），
 //    徹底消除對含虛函式表（Printable vptr）之 IPAddress 執行 memset / 裸 malloc 的 C++ 未定義行為。
@@ -109,6 +116,7 @@ struct ApJob {
     uint64_t bytes;
     int line;
     int height;
+    int print_quality;
     uint8_t peer_ip[4];
 };
 
@@ -1232,6 +1240,8 @@ static ApJob* ap_job_create(const ipp_request_t* req, const uint8_t peer_ip[4])
     snprintf(j->host, sizeof(j->host), "%u.%u.%u.%u", peer_ip[0], peer_ip[1], peer_ip[2], peer_ip[3]);
     ipp_attr_str(ipp_find(req, IPP_TAG_OPERATION, "job-name"), j->name, sizeof(j->name));
     ipp_attr_str(ipp_find(req, IPP_TAG_OPERATION, "requesting-user-name"), j->user, sizeof(j->user));
+    int pq = ipp_attr_int(ipp_find(req, IPP_TAG_JOB, "print-quality"), 0);
+    j->print_quality = (pq == 3 || pq == 4 || pq == 5) ? pq : 0;
     s_active_job = j;
     return j;
 }
@@ -1659,10 +1669,34 @@ static int ap_pipe_page_begin(void* user, const raster_page_t* pg)
         int paper = hp_xqx_paper_for(pg->width, pg->height, pg->dpi);
         xqx_io_t io = {ap_xqx_write, ap_xqx_sync, p};
         p->dpi = pg->dpi;
-        ap_logf("[IPP] 工作 #%d 開始轉碼：%s %d dpi (%dx%d, %s)\n",
+
+        // 解析碳粉濃度與省碳模式：預設讀取網頁/NVS 設定，再依 IPP print-quality
+        //（未帶時退回 URF ph[3] 品質欄位）覆寫：
+        // Draft(3) → ECONOMODE=ON + DENSITY=2；Normal(4) → 依網頁設定；High(5) → DENSITY=5 + ECONOMODE=OFF
+        uint8_t density = 3;
+        bool economode = false;
+        if (s_bridge.get_toner_settings) {
+            s_bridge.get_toner_settings(&density, &economode);
+        }
+        if (density < 1 || density > 5) {
+            density = 3;
+        }
+        int eff_q = (p->job->print_quality == 3 || p->job->print_quality == 4 || p->job->print_quality == 5)
+                    ? p->job->print_quality
+                    : ((pg->quality == 3 || pg->quality == 4 || pg->quality == 5) ? pg->quality : 4);
+        if (eff_q == 3) {
+            density = 2;
+            economode = true;
+        } else if (eff_q == 5) {
+            density = 5;
+            economode = false;
+        }
+
+        ap_logf("[IPP] 工作 #%d 開始轉碼：%s %d dpi (%dx%d, %s | Q=%d D=%u ECO=%s)\n",
                 p->job->id, hp_xqx_papers[paper].name, pg->dpi, pg->width, pg->height,
-                pg->bytes_pp == 3 ? "sRGB" : "gray");
-        p->xqx = hp_xqx_job_begin(&io, pg->dpi, paper);
+                pg->bytes_pp == 3 ? "sRGB" : "gray",
+                eff_q, (unsigned)density, economode ? "ON" : "OFF");
+        p->xqx = hp_xqx_job_begin_opts(&io, pg->dpi, paper, (int)density, economode);
         if (!p->xqx) {
             p->err = IPP_INTERNAL_ERROR;
             return AP_PIPE_ERR_NOMEM;
@@ -1916,7 +1950,7 @@ static void ap_handle_ipp(int slot, bool allow_print)
             int check_st = ap_check_job_request(req, &unsup, &message);
             if (check_st != IPP_OK && check_st != IPP_OK_IGNORED) {
                 status = check_st;
-                if (req->op == IPP_OP_PRINT_JOB && !allow_print) {
+                if (req->op == IPP_OP_PRINT_JOB) {
                     skip_drain = true;
                     c->keep_alive = false;
                 }
@@ -1927,7 +1961,7 @@ static void ap_handle_ipp(int slot, bool allow_print)
             if (!ready) {
                 status = IPP_NOT_ACCEPTING_JOBS;
                 message = "Printer not ready";
-                if (req->op == IPP_OP_PRINT_JOB && !allow_print) {
+                if (req->op == IPP_OP_PRINT_JOB) {
                     skip_drain = true;
                     c->keep_alive = false;
                 }

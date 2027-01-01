@@ -35,6 +35,7 @@ typedef struct {
     int width, height;  // pixels
     int dpi;            // x and y resolution (must be equal)
     int bytes_pp;       // 1 = 8-bit gray, 3 = 8-bit sRGB (white = 0xff)
+    int quality;        // 0 = unspecified, 3 = draft, 4 = normal, 5 = high (URF ph[3])
 } raster_page_t;
 
 typedef struct {

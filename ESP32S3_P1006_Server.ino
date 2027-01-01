@@ -1,5 +1,26 @@
 // =====================================================
-// ESP32-S3 → HP LaserJet P1006 USB 網路列印伺服器（最終定版 v43，Arduino-ESP32 Core 4.0.0）
+// ESP32-S3 → HP LaserJet P1006 USB 網路列印伺服器（最終定版 v44，Arduino-ESP32 Core 4.0.0）
+//
+// v44 相對 v43 的更新：
+//  1. AirPrint 碳粉濃度與省碳模式可調化：
+//     - hp_xqx.h/.c：新增 hp_xqx_job_begin_opts()，預設改回標準 DENSITY=3、ECONOMODE=OFF，
+//       動態產生 PJL DENSITY/ECONOMODE 並同步連動 XQX XQXI_ECONOMODE 旗標；工作初始化合併
+//       PJL 標頭、\x00 + ",XQX" 與 XQX_START_DOC 為單次 raw_write() 送出。
+//     - Port 80 新增 GET /toner.json、POST /toner?density=1..5&economode=0|1 與網頁控制卡片，
+//       改以單一 NVS 鍵值 "toner"（命名空間 "p1006_cfg"）原子寫入斷電保留（相容舊鍵值讀取），
+//       /status 同步顯示。
+//  2. 手機端 print-quality 對應與 IPP 排空優化：
+//     - airprint_server.h/.cpp、raster.h/.c：新增 get_toner_settings 回呼並解析 IPP print-quality
+//       （未帶時退回 Apple URF ph[3] 品質欄位）：Draft(3) → D2+省碳 ON、Normal(4) → 依網頁/NVS 設定、
+//       High(5) → D5+省碳 OFF。
+//     - Print-Job 早期拒收分支比照 Send-Document 一律設 skip_drain / 關閉 keep-alive，避免送出
+//       100 Continue 後白耗時間排空最多 64 KB。
+//  3. 條件編譯解耦與穩定性補強：
+//     - 碳粉設定狀態、NVS 函式、網頁卡片、/toner* 路由與 /status 欄位完整納入
+//       #if ENABLE_AIRPRINT / #if ENABLE_STATUS_SERVER 保護，消除關閉功能時的警告與無效介面。
+//     - status_body 擴大至 2048 B、status_html_escaped 擴大至 2560 B，避免長狀態文字截斷。
+//     - 前端 saveTonerSettings() 改回 ES5 寫法並補上 cache: 'no-store' 與 actionBusy 同步，
+//       POST /toner 並於重啟待命期間回傳 409 Conflict。
 //
 // v43 相對 v42 的更新：
 //  1. 修正 AirPrint C++ 未定義行為與 IPP 協定邊界（airprint_server.cpp）：
@@ -286,7 +307,7 @@ static_assert(USB_DEVID_MAX_LEN % 64 == 0, "USB_DEVID_MAX_LEN must be a multiple
 #define TCP_FLUSH_GAP_MS            20        // TCP 沒有新資料超過這段時間，就先送出已累積的部分
 #define WIFI_LOSS_GRACE_MS          10000     // 列印期間 Wi-Fi 持續中斷超過此時間才結束工作
 
-// 極簡 HTTP 狀態頁與控制端點（GET /、/status、/status.txt、/logs、/history.json；POST /cancel、/soft-reset、/reboot、/ota）
+// 極簡 HTTP 狀態頁與控制端點（GET /、/status、/status.txt、/logs、/history.json、/toner.json；POST /cancel、/soft-reset、/reboot、/toner、/ota）
 #define ENABLE_STATUS_SERVER            1
 #if ENABLE_STATUS_SERVER
 #include "ap_icon_png.h"
@@ -336,6 +357,13 @@ static_assert(USB_DEVID_MAX_LEN % 64 == 0, "USB_DEVID_MAX_LEN must be a multiple
 #define AIRPRINT_IPP_PORT           631
 #define AIRPRINT_PRINTER_NAME       "HP LaserJet P1006"
 #define AIRPRINT_MAKE_MODEL         "HP LaserJet P1006"
+#if ENABLE_AIRPRINT
+#define NVS_CONFIG_NAMESPACE        "p1006_cfg"
+
+// AirPrint 碳粉設定（可由網頁 Port 80 動態切換並寫入 NVS 斷電保留）
+static uint8_t airprint_density = 3;    // 1..5（預設 3 = 標準）
+static bool airprint_economode = false; // 省碳模式（預設 false = OFF）
+#endif
 
 // PSRAM 列印緩衝佇列（Spooler，需開啟 Arduino IDE 的 OPI PSRAM；偵測不到時自動退回直接串流）
 #define ENABLE_PSRAM_SPOOLER        1
@@ -611,8 +639,8 @@ static bool manual_soft_reset_requested = false;
 #endif
 static bool manual_reboot_requested = false;
 static bool ota_reboot_requested = false;
-static char status_body[1792];
-static char status_html_escaped[2240];
+static char status_body[2048];
+static char status_html_escaped[2560];
 static char history_json_buf[3584];
 
 static char cached_fwver[32] = "unknown";
@@ -898,6 +926,69 @@ static void save_print_history_nvs() {
         srv_log_println("[NVS] 列印歷史寫入不完整。");
     }
 }
+#endif
+
+#if ENABLE_AIRPRINT
+static void load_toner_settings_nvs() {
+    Preferences prefs;
+    if (!prefs.begin(NVS_CONFIG_NAMESPACE, true)) {
+        return;
+    }
+    // 優先讀取單一原子鍵值 "toner"（bit7 = ECONOMODE, bits0..2 = DENSITY 1..5）；
+    // 若不存在則退回相容舊版 "density" / "eco" 雙鍵。
+    uint8_t packed = prefs.getUChar("toner", 0);
+    uint8_t d = 3;
+    bool eco = false;
+    if (packed != 0) {
+        d = packed & 0x07U;
+        eco = (packed & 0x80U) != 0;
+    } else {
+        d = prefs.getUChar("density", 3);
+        eco = prefs.getBool("eco", false);
+    }
+    prefs.end();
+    if (d < 1 || d > 5) {
+        d = 3;
+    }
+    airprint_density = d;
+    airprint_economode = eco;
+    srv_log_printf(
+        "[NVS] 已載入 AirPrint 碳粉設定：DENSITY=%u, ECONOMODE=%s。\n",
+        (unsigned)airprint_density,
+        airprint_economode ? "ON" : "OFF"
+    );
+}
+
+#if ENABLE_STATUS_SERVER
+static bool save_toner_settings_nvs(uint8_t density, bool economode) {
+    if (density < 1 || density > 5) {
+        return false;
+    }
+    if (airprint_density == density && airprint_economode == economode) {
+        return true;
+    }
+    Preferences prefs;
+    if (!prefs.begin(NVS_CONFIG_NAMESPACE, false)) {
+        srv_log_println("[NVS] 開啟設定命名空間失敗，無法儲存碳粉設定。");
+        return false;
+    }
+    uint8_t packed = (uint8_t)((economode ? 0x80U : 0x00U) | (density & 0x07U));
+    size_t w = prefs.putUChar("toner", packed);
+    prefs.end();
+    if (w == 0) {
+        srv_log_println("[NVS] AirPrint 碳粉設定寫入失敗。");
+        return false;
+    }
+    airprint_density = density;
+    airprint_economode = economode;
+    srv_log_printf(
+        "[NVS] 已更新 AirPrint 碳粉設定：DENSITY=%u, ECONOMODE=%s。\n",
+        (unsigned)airprint_density,
+        airprint_economode ? "ON" : "OFF"
+    );
+    return true;
+}
+#endif
 #endif
 
 static void record_print_history(
@@ -1750,7 +1841,7 @@ static int format_status_body(const char** out_sys_state) {
     int body_len = snprintf(
         status_body,
         sizeof(status_body),
-        "ESP32-S3 HP LaserJet P1006 Print Server (v43)\n"
+        "ESP32-S3 HP LaserJet P1006 Print Server (v44)\n"
         "---------------------------------------------\n"
         "state            : %s\n"
         "uptime           : %lud %02luh %02lum %02lus (%llu s)\n"
@@ -1764,6 +1855,9 @@ static int format_status_body(const char** out_sys_state) {
         "port_status      : %s\n"
         "port_9100        : %s\n"
         "airprint_631     : %s\n"
+#if ENABLE_AIRPRINT
+        "airprint_toner   : D%u / ECO=%s (Normal)\n"
+#endif
         "cancel_pending   : %s\n"
         "spool_mode       : %s\n"
         "usb_chunk        : %u bytes\n"
@@ -1808,6 +1902,10 @@ static int format_status_body(const char** out_sys_state) {
         port_st_desc,
         server_running ? "listening" : "stopped",
         airprint_desc,
+#if ENABLE_AIRPRINT
+        (unsigned)airprint_density,
+        airprint_economode ? "ON" : "OFF",
+#endif
         cancel_requested ? "yes" : "no",
         spool_desc,
         (unsigned)USB_CHUNK_SIZE,
@@ -1958,6 +2056,42 @@ static void send_http_logs(WiFiClient& client, bool as_download) {
     }
 #endif
 }
+
+#if ENABLE_AIRPRINT
+// 送出目前 AirPrint 碳粉設定（GET /toner.json）
+static void send_http_toner_json(WiFiClient& client) {
+    char body[64];
+    int len = snprintf(
+        body,
+        sizeof(body),
+        "{\"density\":%u,\"economode\":%s}",
+        (unsigned)airprint_density,
+        airprint_economode ? "true" : "false"
+    );
+    if (len < 0) {
+        len = 0;
+    } else if ((size_t)len >= sizeof(body)) {
+        len = (int)sizeof(body) - 1;
+    }
+    char hdr[256];
+    int hdr_len = snprintf(
+        hdr,
+        sizeof(hdr),
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: application/json; charset=utf-8\r\n"
+        "Cache-Control: no-store\r\n"
+        "X-Content-Type-Options: nosniff\r\n"
+        "Content-Length: %d\r\n"
+        "Connection: close\r\n\r\n",
+        len
+    );
+    if (hdr_len > 0 && (size_t)hdr_len < sizeof(hdr)) {
+        if (write_all_client(client, (const uint8_t*)hdr, (size_t)hdr_len, STATUS_HTTP_TIMEOUT_MS) && len > 0) {
+            write_all_client(client, (const uint8_t*)body, (size_t)len, STATUS_HTTP_TIMEOUT_MS);
+        }
+    }
+}
+#endif
 
 // 送出最近列印歷史紀錄（GET /history.json，最新在前）
 static void send_http_history_json(WiFiClient& client) {
@@ -2382,7 +2516,7 @@ details summary{cursor:pointer;font-size:14px;font-weight:600;color:#111827;user
 <body>
 <div class="card">
 <div class="hdr">
-<h1>HP LaserJet P1006 列印伺服器 (v43)</h1>
+<h1>HP LaserJet P1006 列印伺服器 (v44)</h1>
 <span id="badge" class=")HTML";
 
     static const char HTML_PART2[] = R"HTML(">)HTML";
@@ -2434,7 +2568,30 @@ details summary{cursor:pointer;font-size:14px;font-weight:600;color:#111827;user
         R"HTML(</span>
 </div>
 </div>
-
+)HTML"
+#if ENABLE_AIRPRINT
+        R"HTML(
+<div class="card">
+<h2>AirPrint 碳粉濃度設定（寫入 NVS 斷電保留）</h2>
+<div class="actions" style="align-items:center">
+<label style="font-size:13px;font-weight:600" for="tonerDensity">濃度（DENSITY）</label>
+<select id="tonerDensity" style="padding:6px 10px;border:1px solid #cbd5e1;border-radius:6px;font-size:13px;background:#fff">
+<option value="1">1（最淡）</option>
+<option value="2">2（偏淡）</option>
+<option value="3" selected>3（標準）</option>
+<option value="4">4（偏濃）</option>
+<option value="5">5（最濃）</option>
+</select>
+<label style="font-size:13px;display:inline-flex;align-items:center;gap:6px;cursor:pointer">
+<input id="tonerEco" type="checkbox"> 省碳模式（ECONOMODE）
+</label>
+<button id="tonerSaveBtn" type="button" class="btn-refresh" style="padding:7px 14px;font-size:13px">套用並儲存</button>
+</div>
+<p class="note" style="margin:8px 0 0">手機 AirPrint 選擇列印品質時會自動對應：<b>草稿 (Draft)</b> → 省碳 ON + D2；<b>一般 (Normal)</b> → 依上方設定；<b>高品質 (High)</b> → D5 + 省碳 OFF（下一個 AirPrint 工作生效）。</p>
+</div>
+)HTML"
+#endif
+        R"HTML(
 <div class="card">
 <h2>最近列印紀錄（最多 20 筆）</h2>
 <div class="tbl-wrap">
@@ -2504,6 +2661,9 @@ details summary{cursor:pointer;font-size:14px;font-weight:600;color:#111827;user
   var logBox = document.getElementById('logBox');
   var logPre = document.getElementById('logPre');
   var logRefreshBtn = document.getElementById('logRefreshBtn');
+  var tonerDensity = document.getElementById('tonerDensity');
+  var tonerEco = document.getElementById('tonerEco');
+  var tonerSaveBtn = document.getElementById('tonerSaveBtn');
   var otaFile = document.getElementById('otaFile');
   var otaBtn = document.getElementById('otaBtn');
   var otaProg = document.getElementById('otaProg');
@@ -2628,6 +2788,9 @@ details summary{cursor:pointer;font-size:14px;font-weight:600;color:#111827;user
     if (otaBtn) {
       otaBtn.disabled = actionBusy || (stName === 'PRINTING_BUSY');
       otaBtn.title = (stName === 'PRINTING_BUSY') ? '請先取消列印工作再更新韌體' : '上傳 .bin 韌體並無線更新';
+    }
+    if (tonerSaveBtn) {
+      tonerSaveBtn.disabled = actionBusy;
     }
   }
 
@@ -2902,6 +3065,47 @@ details summary{cursor:pointer;font-size:14px;font-weight:600;color:#111827;user
 
   refreshBtn.addEventListener('click', function(){ refreshStatus(); refreshHistory(); });
   cancelBtn.addEventListener('click', cancelPrint);
+  function loadTonerSettings() {
+    if (!tonerDensity || !tonerEco) return;
+    fetch('/toner.json', {cache: 'no-store'}).then(function(r){
+      return r.ok ? r.json() : null;
+    }).then(function(cfg){
+      if (!cfg) return;
+      if (cfg.density >= 1 && cfg.density <= 5) tonerDensity.value = String(cfg.density);
+      tonerEco.checked = !!cfg.economode;
+    }).catch(function(){});
+  }
+
+  function saveTonerSettings() {
+    if (!tonerDensity || !tonerEco) return;
+    var d = parseInt(tonerDensity.value, 10);
+    if (!(d >= 1 && d <= 5)) d = 3;
+    var eco = tonerEco.checked ? 1 : 0;
+    var headers = buildHeaders();
+    if (!headers) return;
+    setActionButtonsDisabled(true);
+    setMsg('正在儲存碳粉設定…', 'info');
+    fetch('/toner?density=' + d + '&economode=' + eco, {
+      method: 'POST',
+      headers: headers,
+      cache: 'no-store'
+    }).then(function(r){
+      return r.text().then(function(t){ return {status: r.status, text: t}; });
+    }).then(function(res){
+      if (res.status === 200) {
+        setMsg('已儲存碳粉設定：DENSITY=' + d + '，ECONOMODE=' + (eco ? 'ON' : 'OFF') + '（下一個 AirPrint 工作生效）。', 'success');
+        refreshStatus();
+      } else {
+        setMsg('儲存碳粉設定失敗（HTTP ' + res.status + '）：' + (res.text || '未知錯誤'), 'error');
+      }
+    }).catch(function(){
+      setMsg('無法連線至 ESP32，儲存失敗。', 'error');
+    }).then(function(){
+      setActionButtonsDisabled(false);
+    });
+  }
+
+  if (tonerSaveBtn) tonerSaveBtn.addEventListener('click', saveTonerSettings);
   if (softResetBtn) softResetBtn.addEventListener('click', softResetPrinter);
   rebootBtn.addEventListener('click', rebootEsp);
   if (otaBtn) otaBtn.addEventListener('click', uploadOta);
@@ -2932,6 +3136,7 @@ details summary{cursor:pointer;font-size:14px;font-weight:600;color:#111827;user
 
   applyStatusText(st.textContent);
   refreshHistory();
+  loadTonerSettings();
 })();
 </script>
 </body>
@@ -3146,6 +3351,12 @@ static bool handle_one_status_client() {
     bool is_logs_path = false;
     bool is_logs_download = false;
     bool is_history_path = false;
+#if ENABLE_AIRPRINT
+    bool is_toner_path = false;
+    bool is_toner_json_path = false;
+    uint8_t req_toner_density = 0;
+    int req_toner_eco = -1;
+#endif
     bool is_icon_path = false;
     bool is_cancel_path = false;
     bool is_soft_reset_path = false;
@@ -3170,6 +3381,19 @@ static bool handle_one_status_client() {
             is_logs_download = has_query_param(path, "download=1");
         } else if (match_http_path_ci(path, "history.json")) {
             is_history_path = true;
+#if ENABLE_AIRPRINT
+        } else if (match_http_path_ci(path, "toner.json")) {
+            is_toner_json_path = true;
+        } else if (match_http_path_ci(path, "toner")) {
+            is_toner_path = true;
+            if (has_query_param(path, "density=1")) req_toner_density = 1;
+            else if (has_query_param(path, "density=2")) req_toner_density = 2;
+            else if (has_query_param(path, "density=3")) req_toner_density = 3;
+            else if (has_query_param(path, "density=4")) req_toner_density = 4;
+            else if (has_query_param(path, "density=5")) req_toner_density = 5;
+            if (has_query_param(path, "economode=0")) req_toner_eco = 0;
+            else if (has_query_param(path, "economode=1")) req_toner_eco = 1;
+#endif
         } else if (match_http_path_ci(path, "icon.png")) {
             is_icon_path = true;
         } else if (match_http_path_ci(path, "cancel")) {
@@ -3183,8 +3407,13 @@ static bool handle_one_status_client() {
         }
     }
 
+#if ENABLE_AIRPRINT
+    bool is_get_resource_path = (is_status_html_path || is_status_text_path || is_logs_path || is_history_path || is_toner_json_path || is_icon_path);
+    bool is_action_path = (is_cancel_path || is_soft_reset_path || is_reboot_path || is_toner_path || is_ota_path);
+#else
     bool is_get_resource_path = (is_status_html_path || is_status_text_path || is_logs_path || is_history_path || is_icon_path);
     bool is_action_path = (is_cancel_path || is_soft_reset_path || is_reboot_path || is_ota_path);
+#endif
     bool headers_done = false;
     bool origin_forbidden = false;
     bool token_matched = (CANCEL_AUTH_TOKEN[0] == '\0');
@@ -3472,6 +3701,33 @@ static bool handle_one_status_client() {
                     "Rebooting ESP32...\n"
                 );
             }
+#if ENABLE_AIRPRINT
+        } else if (is_toner_path) {
+            if (ota_reboot_requested || manual_reboot_requested) {
+                send_http_text(
+                    client,
+                    "409 Conflict",
+                    NULL,
+                    "System is rebooting\n"
+                );
+            } else if (req_toner_density < 1 || req_toner_density > 5 || (req_toner_eco != 0 && req_toner_eco != 1)) {
+                send_http_text(
+                    client,
+                    "400 Bad Request",
+                    NULL,
+                    "Expected density=1..5 and economode=0|1\n"
+                );
+            } else if (!save_toner_settings_nvs(req_toner_density, req_toner_eco == 1)) {
+                send_http_text(
+                    client,
+                    "500 Internal Server Error",
+                    NULL,
+                    "Failed to save toner settings\n"
+                );
+            } else {
+                send_http_toner_json(client);
+            }
+#endif
         } else if (is_ota_path) {
 #if !ENABLE_WEB_OTA
             (void)has_content_length;
@@ -3531,6 +3787,14 @@ static bool handle_one_status_client() {
         client.stop();
         return true;
     }
+
+#if ENABLE_AIRPRINT
+    if (is_toner_json_path) {
+        send_http_toner_json(client);
+        client.stop();
+        return true;
+    }
+#endif
 
     if (is_icon_path) {
         char hdr[256];
@@ -5552,6 +5816,15 @@ static uint8_t ap_get_hw_alert_flags() {
 #endif
 }
 
+static void ap_get_toner_settings(uint8_t* out_density, bool* out_economode) {
+    if (out_density) {
+        *out_density = airprint_density;
+    }
+    if (out_economode) {
+        *out_economode = airprint_economode;
+    }
+}
+
 #if ENABLE_PSRAM_SPOOLER
 static bool ap_usb_step_tx(bool flush_now);
 #endif
@@ -5785,6 +6058,7 @@ static void start_airprint() {
     bridge.is_cancel_requested  = ap_is_cancel_requested;
     bridge.request_cancel       = ap_request_cancel;
     bridge.get_hw_alert_flags   = ap_get_hw_alert_flags;
+    bridge.get_toner_settings   = ap_get_toner_settings;
     bridge.pump_system          = ap_pump_system;
     bridge.log_msg              = ap_log_msg;
     bridge.usb_job_begin        = ap_usb_job_begin;
@@ -6308,6 +6582,9 @@ void setup() {
 
 #if ENABLE_NVS_HISTORY
     load_print_history_nvs();
+#endif
+#if ENABLE_AIRPRINT
+    load_toner_settings_nvs();
 #endif
 
     // 0. 讀取 RTC 保留狀態（自癒重啟次數與前次重啟原因）

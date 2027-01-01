@@ -24,6 +24,12 @@
 // with FastRes 1200 (VIDEO_BPP=2, 1200x600) Floyd-Steinberg dithering,
 // foo2xqx-aligned printable margin clipping, and Big-Endian XQX (",XQX") wire framing.
 //
+// v44 更新：
+//  - 新增 hp_xqx_job_begin_opts() 支援動態設定 PJL DENSITY（1..5）與 ECONOMODE（ON/OFF），
+//    並同步連動 XQX XQXI_ECONOMODE 旗標；hp_xqx_job_begin() 預設改回標準 DENSITY=3、ECONOMODE=OFF。
+//  - 工作初始化合併 PJL 標頭、結尾 \x00 + ",XQX" 與 XQX_START_DOC 為單次 raw_write() 送出，
+//    減少無 PSRAM 直接串流模式下的零碎 USB 封包開銷。
+//
 // v42 更新：
 //  - 比照 jbig1_enc.c 與 raster.c 啟用 GCC -O2 最佳化，加速 FastRes 1200 半色調誤差擴散熱迴圈。
 //
@@ -35,6 +41,7 @@
 #include "jbig1_enc.h"
 #include "ap_mem.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -85,6 +92,8 @@ static const int clip_h600_tbl[HP_XQX_NUM_PAPERS] = {6848, 6432};
 struct xqx_job {
     xqx_io_t io;
     int dpi, paper, clip_w600, width, height, row_bytes;
+    int density;
+    bool economode;
     int src_w, src_h, src_x0, src_y0, bpp, next_y, lines, pages;
     bool open, failed, jbig_init, plane_started, err_cur_dirty, cur_row_dirty;
     uint32_t jbig_chunks;
@@ -201,16 +210,20 @@ static int xqx_emit_plane(void *ctx, const uint8_t *data, size_t len)
     return 0;
 }
 
-xqx_job_t *hp_xqx_job_begin(const xqx_io_t *io, int dpi, int paper)
+xqx_job_t *hp_xqx_job_begin_opts(const xqx_io_t *io, int dpi, int paper, int density, bool economode)
 {
     if (!io || !io->write || dpi != HP_XQX_DPI || paper < 0 || paper >= HP_XQX_NUM_PAPERS)
         return NULL;
+    if (density < 1 || density > 5)
+        density = 3;
     xqx_job_t *j = (xqx_job_t *)calloc(1, sizeof(*j));
     if (!j)
         return NULL;
     j->io = *io;
     j->dpi = dpi;
     j->paper = paper;
+    j->density = density;
+    j->economode = economode;
     j->clip_w600 = clip_w600_tbl[paper];
     int raw_w1200 = j->clip_w600 * 2;
     j->width = (raw_w1200 + 127) & ~127;
@@ -242,14 +255,31 @@ xqx_job_t *hp_xqx_job_begin(const xqx_io_t *io, int dpi, int paper)
     memset(j->err_cur, 0, err_bytes);
     memset(j->err_nxt, 0, err_bytes);
 
-    static const char pjl[] =
+    // 合併 PJL 標頭、\x00 + UEL + ",XQX" 與 XQX_START_DOC（8 + 7 * 12 = 92 bytes）為單次 raw_write()
+    uint8_t init_pkt[300];
+    int pjl_len = snprintf(
+        (char *)init_pkt, 192,
         UEL "@PJL JOB\n"
             "@PJL SET JAMRECOVERY=OFF\n"
-            "@PJL SET DENSITY=4\n"
-            "@PJL SET ECONOMODE=OFF\n"
-            "@PJL SET RET=MEDIUM\n"
-            "\x00" UEL ",XQX";
-    uint8_t sdoc[8 + 7 * 12];
+            "@PJL SET DENSITY=%d\n"
+            "@PJL SET ECONOMODE=%s\n"
+            "@PJL SET RET=MEDIUM\n",
+        j->density, j->economode ? "ON" : "OFF");
+    static const char pjl_tail[] = "\x00" UEL ",XQX";
+    const size_t tail_len = sizeof(pjl_tail) - 1;
+    const size_t sdoc_len = 8 + 7 * 12;
+
+    if (pjl_len <= 0 || (size_t)pjl_len >= 192 ||
+        (size_t)pjl_len + tail_len + sdoc_len > sizeof(init_pkt)) {
+        free(j->cur_row);
+        free(j->err_cur);
+        free(j->err_nxt);
+        free(j);
+        return NULL;
+    }
+
+    memcpy(init_pkt + pjl_len, pjl_tail, tail_len);
+    uint8_t *sdoc = init_pkt + pjl_len + tail_len;
     put_be32(sdoc + 0, XQX_START_DOC);
     put_be32(sdoc + 4, 7);
     put_u32_item(sdoc + 8 + 0 * 12, 0x80000000u, 84);
@@ -260,7 +290,7 @@ xqx_job_t *hp_xqx_job_begin(const xqx_io_t *io, int dpi, int paper)
     put_u32_item(sdoc + 8 + 5 * 12, 0x10000003u, 1);
     put_u32_item(sdoc + 8 + 6 * 12, XQXI_END, 0xdeadbeefu);
 
-    if (raw_write(j, pjl, sizeof(pjl) - 1) || raw_write(j, sdoc, sizeof(sdoc))) {
+    if (raw_write(j, init_pkt, (size_t)pjl_len + tail_len + sdoc_len)) {
         free(j->cur_row);
         free(j->err_cur);
         free(j->err_nxt);
@@ -268,6 +298,11 @@ xqx_job_t *hp_xqx_job_begin(const xqx_io_t *io, int dpi, int paper)
         return NULL;
     }
     return j;
+}
+
+xqx_job_t *hp_xqx_job_begin(const xqx_io_t *io, int dpi, int paper)
+{
+    return hp_xqx_job_begin_opts(io, dpi, paper, 3, false);
 }
 
 int hp_xqx_page_begin(xqx_job_t *j, int src_w, int src_h, int bpp)
@@ -309,7 +344,7 @@ int hp_xqx_page_begin(xqx_job_t *j, int src_w, int src_h, int bpp)
     put_u32_item(spg + 8 + 9 * 12, XQXI_VIDEO_BPP, 2);
     put_u32_item(spg + 8 + 10 * 12, XQXI_VIDEO_X, (uint32_t)j->clip_w600);
     put_u32_item(spg + 8 + 11 * 12, XQXI_VIDEO_Y, (uint32_t)j->height);
-    put_u32_item(spg + 8 + 12 * 12, XQXI_ECONOMODE, 0);
+    put_u32_item(spg + 8 + 12 * 12, XQXI_ECONOMODE, j->economode ? 1u : 0u);
     put_u32_item(spg + 8 + 13 * 12, XQXI_DMPAPER, dm_paper_codes[j->paper]);
     put_u32_item(spg + 8 + 14 * 12, XQXI_END, 0xdeadbeefu);
 
