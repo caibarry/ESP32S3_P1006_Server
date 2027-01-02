@@ -1,5 +1,24 @@
 // =====================================================
-// ESP32-S3 → HP LaserJet P1006 USB 網路列印伺服器（最終定版 v44，Arduino-ESP32 Core 4.0.0）
+// ESP32-S3 → HP LaserJet P1006 USB 網路列印伺服器（最終定版 v45，Arduino-ESP32 Core 4.0.0）
+//
+// v45 相對 v44 的更新：
+//  1. mDNS 故障隔離與 Wi-Fi 短暫重連自動刷新：
+//     - enter_fault_state() 進入故障保護時，若先前已啟用 mDNS，立即撤銷 _pdl-datastream._tcp 與
+//       _ipp._tcp 廣播（僅保留 _http._tcp 狀態診斷頁），避免區網裝置持續搜到已停用的列印服務。
+//     - 註冊輕量 WiFi.onEvent() 監聽 ARDUINO_EVENT_WIFI_STA_GOT_IP，即使 Wi-Fi 在 10 秒輪詢間隔內
+//       或列印途中短暫閃斷重連，回到主迴圈後亦立即刷新 mDNS（並視需要補啟 AirPrint / NTP）。
+//  2. AirPrint 停服保護、防看門狗卡死與協定細節（airprint_server.cpp）：
+//     - airprint_server_stop() 改為僅在實際有 AirPrint 工作佔用 USB 時才觸發 request_cancel()，
+//       避免停服時誤中止無關的 Port 9100 列印工作。
+//     - ap_try_parse_headers() 遇內嵌 NUL 或請求行/標頭行超長立即中斷關閉，並限制單次輪詢
+//       refill 上限（最多 4 次 / 8 KB），防止無換行二進位串流獨佔 loopTask 觸發 WDT。
+//     - ap_media_col_supported() 拒絕深度 > 2 的巢狀集合，並於進入 media-size 時重置 w/h。
+//     - ap_body_read_until() chunked 長度解析嚴格驗證首字元為十六進位並拒絕 0x/0X（RFC 9112）。
+//  3. Port 80 狀態伺服器防阻塞與錯誤紀錄精準化：
+//     - write_all_client() 加入整份回應總逾時上限（列印期間 600 ms、待機 3000 ms），
+//       防止慢速 HTTP 客戶端緩慢讀取網頁或 /logs 拖慢進行中的列印工作。
+//     - handle_one_status_client() 請求行緩衝擴充至 256 B，超長時明確回傳 414 URI Too Long。
+//     - ap_usb_job_end() 排除 system_fault 觸發的停機取消，避免故障中止的 AirPrint 工作誤記為 CANCELED。
 //
 // v44 相對 v43 的更新：
 //  1. AirPrint 碳粉濃度與省碳模式可調化：
@@ -1130,9 +1149,25 @@ bool init_watchdog() {
 }
 
 // =====================================================
-// Wi-Fi 初始化
+// Wi-Fi 初始化與重連事件
 // =====================================================
+static bool wifi_event_registered = false;
+static volatile bool wifi_got_ip_ready = false;
+static volatile bool wifi_reconnected_event = false;
+
+static void on_wifi_event(WiFiEvent_t event) {
+
+    if (event == ARDUINO_EVENT_WIFI_STA_GOT_IP && wifi_got_ip_ready) {
+        wifi_reconnected_event = true;
+    }
+}
+
 bool connect_wifi() {
+
+    if (!wifi_event_registered) {
+        WiFi.onEvent(on_wifi_event);
+        wifi_event_registered = true;
+    }
 
     WiFi.persistent(false);   // 不把 SSID/密碼寫入 flash
     WiFi.mode(WIFI_STA);
@@ -1172,6 +1207,8 @@ bool connect_wifi() {
         (unsigned)ip[3]
     );
 
+    wifi_got_ip_ready = true;
+    wifi_reconnected_event = false;
     return true;
 }
 
@@ -1572,6 +1609,9 @@ static bool has_query_param(const char* path, const char* kv) {
 }
 
 // 分段寫出 HTTP 回應內容；緩衝滿時同步餵狗並以非阻塞方式處理 USB 事件
+static bool status_resp_deadline_active = false;
+static unsigned long status_resp_deadline_ms = 0;
+
 static bool write_all_client(
     WiFiClient& client,
     const uint8_t* data,
@@ -1579,10 +1619,20 @@ static bool write_all_client(
     uint32_t timeout_ms
 ) {
 
+    unsigned long now_ms = millis();
+    if (!status_resp_deadline_active) {
+        // 整份 HTTP 回應共用總時限：列印期間壓縮至 600 ms，避免慢速客戶端拖慢協作列印迴圈
+        status_resp_deadline_ms = now_ms + (job_active ? 600UL : 3000UL);
+        status_resp_deadline_active = true;
+    }
+
     size_t written_total = 0;
-    unsigned long start_ms = millis();
+    unsigned long start_ms = now_ms;
 
     while (written_total < len) {
+        if ((long)(millis() - status_resp_deadline_ms) >= 0) {
+            return false;
+        }
         size_t n = client.write(data + written_total, len - written_total);
         if (n > 0) {
             written_total += n;
@@ -1841,7 +1891,7 @@ static int format_status_body(const char** out_sys_state) {
     int body_len = snprintf(
         status_body,
         sizeof(status_body),
-        "ESP32-S3 HP LaserJet P1006 Print Server (v44)\n"
+        "ESP32-S3 HP LaserJet P1006 Print Server (v45)\n"
         "---------------------------------------------\n"
         "state            : %s\n"
         "uptime           : %lud %02luh %02lum %02lus (%llu s)\n"
@@ -2516,7 +2566,7 @@ details summary{cursor:pointer;font-size:14px;font-weight:600;color:#111827;user
 <body>
 <div class="card">
 <div class="hdr">
-<h1>HP LaserJet P1006 列印伺服器 (v44)</h1>
+<h1>HP LaserJet P1006 列印伺服器 (v45)</h1>
 <span id="badge" class=")HTML";
 
     static const char HTML_PART2[] = R"HTML(">)HTML";
@@ -3293,12 +3343,16 @@ static bool handle_one_status_client() {
         return true;
     }
 
+    // 重置本筆回應的總逾時上限（於首次 write_all_client() 啟動計時）
+    status_resp_deadline_active = false;
+
     // 只讀取第一行 HTTP Request Line；列印期間縮短等待時間，降低預連線空 socket 的停頓
     uint32_t req_timeout_ms = job_active ? STATUS_HTTP_BUSY_TIMEOUT_MS : STATUS_HTTP_TIMEOUT_MS;
-    char req_line[96];
+    char req_line[256];
     size_t req_len = 0;
     unsigned long start_ms = millis();
     bool line_done = false;
+    bool req_line_truncated = false;
 
     while (
         (client.connected() || client.available()) &&
@@ -3321,8 +3375,12 @@ static bool handle_one_status_client() {
                 line_done = true;
                 break;
             }
-            if (c != '\r' && req_len < sizeof(req_line) - 1) {
-                req_line[req_len++] = c;
+            if (c != '\r') {
+                if (req_len < sizeof(req_line) - 1) {
+                    req_line[req_len++] = c;
+                } else {
+                    req_line_truncated = true;
+                }
             }
         }
 
@@ -3338,6 +3396,12 @@ static bool handle_one_status_client() {
     // 若逾時未收到完整請求行（常見於 Chrome / Edge 預連線空 socket），
     // 直接靜默關閉，不可回傳 404 Not Found 污染瀏覽器下一次請求。
     if (!line_done || req_len == 0) {
+        client.stop();
+        return true;
+    }
+
+    if (req_line_truncated) {
+        send_http_text(client, "414 URI Too Long", NULL, "URI Too Long\n");
         client.stop();
         return true;
     }
@@ -3860,6 +3924,7 @@ void handle_status_server() {
 // 此狀態下不會再提交任何 USB 傳輸（可能仍有未完成的傳輸佔用緩衝區）。
 static void enter_fault_state(const char* why) {
 
+    bool was_fault = system_fault;
     system_fault = true;
     printer_ready = false;
     fw_state = FW_STATE_IDLE;
@@ -3883,6 +3948,18 @@ static void enter_fault_state(const char* why) {
     stop_print_server();
 #if ENABLE_AIRPRINT
     airprint_server_stop();
+#endif
+#if ENABLE_MDNS
+    // 若先前在正常模式已廣播列印服務，立刻重設 mDNS 僅保留 _http._tcp 狀態診斷頁
+    if (!was_fault && mdns_running) {
+        MDNS.end();
+        mdns_running = false;
+#if ENABLE_STATUS_SERVER
+        start_mdns();
+#endif
+    }
+#else
+    (void)was_fault;
 #endif
 }
 
@@ -6023,7 +6100,7 @@ static void ap_usb_job_end(bool ok, bool canceled, IPAddress peer_ip, uint32_t d
     ap_usb_tx = {false, 0, 0, false};
     ap_usb_failed = false;
 
-    bool canceled_by_user = canceled || cancel_requested;
+    bool canceled_by_user = !system_fault && (canceled || cancel_requested);
     job_active = false;
     cancel_requested = false;
     job_phase = JOB_PHASE_IDLE;
@@ -6965,6 +7042,7 @@ void loop() {
 
             if (wifiFailCount > 0) {
                 wifiFailCount = 0;
+                wifi_reconnected_event = false;
                 srv_log_println("[Wi-Fi] 連線已自動恢復。");
 #if ENABLE_MDNS
                 if (mdns_running) {
@@ -6985,6 +7063,30 @@ void loop() {
 #endif
             }
         }
+    }
+
+    // 處理 10 秒輪詢間隔內（或列印期間）短暫斷線自動重連事件，立即刷新 mDNS
+    if (wifi_reconnected_event && WiFi.status() == WL_CONNECTED) {
+        wifi_reconnected_event = false;
+        wifiFailCount = 0;
+        srv_log_println("[Wi-Fi] 偵測到短暫斷線重連，重新整理網路服務。");
+#if ENABLE_MDNS
+        if (mdns_running) {
+            MDNS.end();
+            mdns_running = false;
+        }
+        start_mdns();
+#endif
+#if ENABLE_AIRPRINT
+        if (!airprint_server_is_running()) {
+            start_airprint();
+        }
+#endif
+#if ENABLE_NTP
+        if (!ntp_started) {
+            start_ntp();
+        }
+#endif
     }
 
 #if ENABLE_MDNS

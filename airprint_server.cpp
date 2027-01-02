@@ -11,6 +11,14 @@
 //   image/urf (Apple URF "UNIRAST\0"), image/pwg-raster ("RaS2"),
 //   application/octet-stream (auto-detected).
 //
+// v45 更新：
+//  - airprint_server_stop() 僅在實際有 AirPrint 工作佔用 USB 時才呼叫 request_cancel()，
+//    避免停服時誤中止無關的 Port 9100 列印工作。
+//  - ap_try_parse_headers() 遇內嵌 NUL 或請求行/標頭行超長立即返回 -1，並限制單次輪詢
+//    refill 次數（最多 4 次），防止異常或無換行二進位串流卡死 loopTask / WDT。
+//  - ap_media_col_supported() 拒絕深度 > 2 的巢狀集合，並於進入 media-size 時重置 w/h。
+//  - ap_body_read_until() chunked 長度解析嚴格驗證首字元為十六進位並拒絕 0x/0X 前綴（RFC 9112）。
+//
 // v44 更新：
 //  - 新增 AirPrintBridge::get_toner_settings 選用回呼並於 ApJob 讀取 IPP print-quality
 //    （若客戶端未帶則退回 Apple URF ph[3] 品質欄位），自動對應碳粉設定：
@@ -502,6 +510,11 @@ static int ap_body_read_until(ApConn* c, uint8_t* out, size_t n, uint32_t deadli
             c->body_broken = true;
             return -1;
         }
+        if (!isxdigit((unsigned char)line[0]) ||
+            (line[0] == '0' && (line[1] == 'x' || line[1] == 'X'))) {
+            c->body_broken = true;
+            return -1;
+        }
         char* end = NULL;
         errno = 0;
         long long sz = strtoll(line, &end, 16);
@@ -662,8 +675,13 @@ static void ap_process_header_line(ApConn* c, char* line, bool ovf)
 
 static int ap_try_parse_headers(ApConn* c)
 {
+    int refills = 0;
     for (;;) {
         if (c->pos >= c->len) {
+            // 單次輪詢限制最多讀取 4 次緩衝（8 KB），防止異常串流獨佔 loopTask / WDT
+            if (++refills > 4) {
+                return 0;
+            }
             int r = ap_conn_fill_nb(c);
             if (r == 0) {
                 return 0;
@@ -674,6 +692,9 @@ static int ap_try_parse_headers(ApConn* c)
         }
         while (c->pos < c->len) {
             char ch = (char)c->buf[c->pos++];
+            if (ch == '\0') {
+                return -1;
+            }
             if (!c->req_line_done) {
                 if (!c->req_started && (ch == '\r' || ch == '\n')) {
                     continue;
@@ -696,11 +717,10 @@ static int ap_try_parse_headers(ApConn* c)
                     c->req_line_done = true;
                     continue;
                 }
-                if (c->req_line_len < sizeof(c->req_line) - 1) {
-                    c->req_line[c->req_line_len++] = ch;
-                } else {
-                    c->req_line_ovf = true;
+                if (c->req_line_len >= sizeof(c->req_line) - 1) {
+                    return -1;
                 }
+                c->req_line[c->req_line_len++] = ch;
             } else {
                 if (ch == '\r') {
                     continue;
@@ -722,11 +742,10 @@ static int ap_try_parse_headers(ApConn* c)
                     c->hdr_line_ovf = false;
                     continue;
                 }
-                if (c->hdr_line_len < sizeof(c->hdr_line) - 1) {
-                    c->hdr_line[c->hdr_line_len++] = ch;
-                } else {
-                    c->hdr_line_ovf = true;
+                if (c->hdr_line_len >= sizeof(c->hdr_line) - 1) {
+                    return -1;
                 }
+                c->hdr_line[c->hdr_line_len++] = ch;
             }
         }
     }
@@ -1423,8 +1442,12 @@ static bool ap_media_col_supported(const ipp_request_t* req, int begin, int* end
         }
         last = i;
         if (a->tag == IPP_TAG_BEGIN_COLLECTION) {
-            if (++depth == 2 && strcmp(member, "media-size") != 0) {
+            if (++depth > 2 || (depth == 2 && strcmp(member, "media-size") != 0)) {
                 break;
+            }
+            if (depth == 2) {
+                w = -1;
+                h = -1;
             }
             continue;
         }
@@ -2421,6 +2444,8 @@ bool airprint_server_start(const AirPrintBridge* bridge)
 void airprint_server_stop(void)
 {
     s_running = false;
+    bool had_usb_job = (s_active_job != NULL &&
+                        (s_active_job->state == AP_JOB_PROCESSING || s_active_job->opening));
     if (s_active_job) {
         s_active_job->cancel = true;
         // 尚未進入文件接收的 Create-Job 待命工作立即結案並釋放 s_active_job，
@@ -2429,7 +2454,7 @@ void airprint_server_stop(void)
             ap_job_finish(s_active_job, AP_JOB_CANCELED);
         }
     }
-    if (s_bridge_valid && s_bridge.request_cancel) {
+    if (had_usb_job && s_bridge_valid && s_bridge.request_cancel) {
         s_bridge.request_cancel();
     }
     if (s_listen_fd >= 0) {
