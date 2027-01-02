@@ -256,15 +256,17 @@ xqx_job_t *hp_xqx_job_begin_opts(const xqx_io_t *io, int dpi, int paper, int den
     memset(j->err_nxt, 0, err_bytes);
 
     // 合併 PJL 標頭、\x00 + UEL + ",XQX" 與 XQX_START_DOC（8 + 7 * 12 = 92 bytes）為單次 raw_write()
+    // 注意：UEL 含 "%-12345X"，絕不可直接串入 snprintf 格式字串，必須以 "%s" 傳入，
+    // 否則 snprintf 會將 %-12345X 誤認為格式符，導致參數錯位與 ESP_RST_PANIC（LoadProhibited）！
     uint8_t init_pkt[300];
     int pjl_len = snprintf(
         (char *)init_pkt, 192,
-        UEL "@PJL JOB\n"
-            "@PJL SET JAMRECOVERY=OFF\n"
-            "@PJL SET DENSITY=%d\n"
-            "@PJL SET ECONOMODE=%s\n"
-            "@PJL SET RET=MEDIUM\n",
-        j->density, j->economode ? "ON" : "OFF");
+        "%s@PJL JOB\n"
+        "@PJL SET JAMRECOVERY=OFF\n"
+        "@PJL SET DENSITY=%d\n"
+        "@PJL SET ECONOMODE=%s\n"
+        "@PJL SET RET=MEDIUM\n",
+        UEL, j->density, j->economode ? "ON" : "OFF");
     static const char pjl_tail[] = "\x00" UEL ",XQX";
     const size_t tail_len = sizeof(pjl_tail) - 1;
     const size_t sdoc_len = 8 + 7 * 12;

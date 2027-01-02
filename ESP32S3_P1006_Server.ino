@@ -6592,6 +6592,8 @@ void setup() {
 
     // 連續 Panic / WDT 超過上限：不啟動 USB Host，仍嘗試連上 Wi-Fi 開啟 /status 與 mDNS 以便遠端診斷
     if (rtc_selfheal_count > SELFHEAL_MAX_RESTARTS) {
+        // 先標記 system_fault = true，確保 start_mdns() 只廣播 _http._tcp 診斷頁
+        system_fault = true;
 #if ENABLE_STATUS_SERVER
         if (connect_wifi()) {
             start_status_server();
